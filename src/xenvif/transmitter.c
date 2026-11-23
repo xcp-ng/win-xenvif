@@ -2503,62 +2503,29 @@ __TransmitterRingFakeResponses(
     _Out_ PXENVIF_TRANSMITTER_RING  Ring
     )
 {
-    RING_IDX                        rsp_prod;
     USHORT                          id;
     ULONG                           Count;
-
-    // This is only called when the backend went away. We need
-    // to mimic the behavior of the backend and turn requests into
-    // appropriate responses.
-
-    KeMemoryBarrier();
-
-    // We can't trust anything in the shared ring
-    SHARED_RING_INIT(Ring->Shared);
-    rsp_prod = Ring->Front.rsp_cons;
-
-    KeMemoryBarrier();
 
     Count = 0;
     for (id = 0; id <= XENVIF_TRANSMITTER_MAXIMUM_FRAGMENT_ID; id++) {
         PXENVIF_TRANSMITTER_FRAGMENT    Fragment;
-        netif_tx_response_t             *rsp;
-        ULONG                           Extra;
 
         Fragment = Ring->Pending[id];
+        Ring->Pending[id] = NULL;
 
         if (Fragment == NULL)
             continue;
 
-        rsp = RING_GET_RESPONSE(&Ring->Front, rsp_prod);
-        rsp_prod++;
+        __TransmitterRingCompleteFragment(Ring, Fragment, NETIF_RSP_DROPPED);
         Count++;
-
-        rsp->id = Fragment->Id;
-        rsp->status = NETIF_RSP_DROPPED;
-
-        for (Extra = 0; Extra < Fragment->Extra; Extra++) {
-            rsp = RING_GET_RESPONSE(&Ring->Front, rsp_prod);
-            rsp_prod++;
-            Count++;
-
-            rsp->status = NETIF_RSP_NULL;
-        }
     }
 
-    KeMemoryBarrier();
-
-    Ring->Shared->rsp_prod = rsp_prod;
-
-    KeMemoryBarrier();
-
-    ASSERT3U(Ring->Shared->rsp_prod, ==, Ring->Front.req_prod_pvt);
+    Ring->ResponsesProcessed = Ring->RequestsPushed;
+    Ring->Poisoned = TRUE;
 
     if (Count != 0) {
         PXENVIF_TRANSMITTER Transmitter;
         PXENVIF_FRONTEND    Frontend;
-
-        Ring->Poisoned = TRUE;
 
         Transmitter = Ring->Transmitter;
         Frontend = Transmitter->Frontend;
@@ -4043,7 +4010,6 @@ __TransmitterRingDisable(
                      Ring->DebugCallback);
 
         __TransmitterRingFakeResponses(Ring);
-        (VOID) TransmitterRingPoll(Ring);
     }
 
     Ring->Enabled = FALSE;
