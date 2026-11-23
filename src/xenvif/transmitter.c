@@ -2521,7 +2521,6 @@ __TransmitterRingFakeResponses(
     }
 
     Ring->ResponsesProcessed = Ring->RequestsPushed;
-    Ring->Poisoned = TRUE;
 
     if (Count != 0) {
         PXENVIF_TRANSMITTER Transmitter;
@@ -4012,7 +4011,7 @@ __TransmitterRingDisable(
                      &Transmitter->DebugInterface,
                      Ring->DebugCallback);
 
-        __TransmitterRingFakeResponses(Ring);
+        Ring->Poisoned = TRUE;
     }
 
     Ring->Enabled = FALSE;
@@ -4032,6 +4031,12 @@ __TransmitterRingDisconnect(
 {
     PXENVIF_TRANSMITTER             Transmitter;
     PXENVIF_FRONTEND                Frontend;
+
+    if (Ring->Poisoned) {
+        __TransmitterRingAcquireLock(Ring);
+        __TransmitterRingFakeResponses(Ring);
+        __TransmitterRingReleaseLock(Ring);
+    }
 
     ASSERT(Ring->Connected);
     Ring->Connected = FALSE;
