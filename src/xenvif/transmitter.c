@@ -2576,6 +2576,9 @@ TransmitterRingPoll(
             break;
         }
 
+        if (rsp_prod - rsp_cons > Ring->Front.req_prod_pvt - rsp_cons)
+            break;
+
         Extra = 0;
         while (rsp_cons != rsp_prod) {
             netif_tx_response_t             *rsp;
