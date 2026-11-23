@@ -2084,6 +2084,9 @@ ReceiverRingPoll(
             break;
         }
 
+        if (rsp_prod - rsp_cons > Ring->Front.req_prod_pvt - rsp_cons)
+            break;
+
         while (rsp_cons != rsp_prod) {
             netif_rx_response_t         *rsp;
             uint16_t                    id;
