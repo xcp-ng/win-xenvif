@@ -2524,9 +2524,11 @@ TransmitterRingPoll(
 
             ASSERT3U(Extra, ==, 0);
 
-            id = rsp->id;
+            id = ReadUShortNoFence(&rsp->id);
 
-            ASSERT3U(id, <=, XENVIF_TRANSMITTER_MAXIMUM_FRAGMENT_ID);
+            if (id > XENVIF_TRANSMITTER_MAXIMUM_FRAGMENT_ID)
+                continue;
+
             Fragment = Ring->Pending[id];
             Ring->Pending[id] = NULL;
 
