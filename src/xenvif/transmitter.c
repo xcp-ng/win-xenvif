@@ -2271,12 +2271,10 @@ __TransmitterRingPostFragments(
 
                 Fragment->Extra++;
 
-                if (req->flags & NETTXF_extra_info) {
-                    ASSERT(extra != NULL);
+                if (extra != NULL)
                     extra->flags |= XEN_NETIF_EXTRA_FLAG_MORE;
-                } else {
+                else
                     req->flags |= NETTXF_extra_info;
-                }
 
                 extra = (struct netif_extra_info *)RING_GET_REQUEST(&Ring->Front, req_prod);
                 req_prod++;
@@ -2307,12 +2305,10 @@ __TransmitterRingPostFragments(
             if (Hash.Algorithm == XENVIF_PACKET_HASH_ALGORITHM_TOEPLITZ &&
                 Hash.Type != XENVIF_PACKET_HASH_TYPE_NONE) {
 
-                if (req->flags & NETTXF_extra_info) {
-                    ASSERT(extra != NULL);
+                if (extra != NULL)
                     extra->flags |= XEN_NETIF_EXTRA_FLAG_MORE;
-                } else {
+                else
                     req->flags |= NETTXF_extra_info;
-                }
 
                 Fragment->Extra++;
 
@@ -2351,9 +2347,9 @@ __TransmitterRingPostFragments(
         }
 
         // Store a copy of the request in case we need to fake a response ourselves
-        ASSERT3U(req->id, <=, XENVIF_TRANSMITTER_MAXIMUM_FRAGMENT_ID);
-        ASSERT3P(Ring->Pending[req->id], ==, NULL);
-        Ring->Pending[req->id] = Fragment;
+        ASSERT3U(Fragment->Id, <=, XENVIF_TRANSMITTER_MAXIMUM_FRAGMENT_ID);
+        ASSERT3P(Ring->Pending[Fragment->Id], ==, NULL);
+        Ring->Pending[Fragment->Id] = Fragment;
     }
     ASSERT(!FirstRequest);
 
