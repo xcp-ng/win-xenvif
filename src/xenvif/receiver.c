@@ -2173,7 +2173,9 @@ ReceiverRingPoll(
 
                 Extra = (extra->flags & XEN_NETIF_EXTRA_FLAG_MORE) ? TRUE : FALSE;
             } else {
-                PUCHAR  BaseVa;
+                PUCHAR      BaseVa;
+                uint16_t    offset;
+                int16_t     status;
 
                 ASSERT3U(rsp->id, ==, id);
 
@@ -2181,15 +2183,24 @@ ReceiverRingPoll(
                 BaseVa = Mdl->MappedSystemVa;
                 ASSERT(BaseVa != NULL);
 
-                Mdl->ByteOffset = rsp->offset;
+                offset = ReadUShortNoFence(&rsp->offset);
+                status = ReadNoFence16(&rsp->status);
 
-                BaseVa += rsp->offset;
+                if (status < 0 ||
+                    offset >= PAGE_SIZE ||
+                    offset + status > PAGE_SIZE) {
+                    Error = TRUE;
+
+                    offset = 0;
+                    status = 0;
+                }
+
+                Mdl->ByteOffset = offset;
+
+                BaseVa += offset;
                 Mdl->MappedSystemVa = BaseVa;
 
-                Mdl->ByteCount = rsp->status;
-
-                if (rsp->status < 0)
-                    Error = TRUE;
+                Mdl->ByteCount = status;
 
                 if (Packet == NULL) {   // SOP
                     Packet = CONTAINING_RECORD(Mdl, XENVIF_RECEIVER_PACKET, Mdl);
