@@ -2378,6 +2378,127 @@ fail1:
 #undef  RING_SLOTS_AVAILABLE
 
 static FORCEINLINE VOID
+__TransmitterRingCompletePacket(
+    _Out_ PXENVIF_TRANSMITTER_RING      Ring,
+    _Out_ PXENVIF_TRANSMITTER_PACKET    Packet
+    )
+{
+    InsertTailList(&Ring->PacketComplete, &Packet->ListEntry);
+    Ring->PacketsCompleted++;
+}
+
+static FORCEINLINE VOID
+__TransmitterRingCompleteFragment(
+    _Inout_ PXENVIF_TRANSMITTER_RING        Ring,
+    _Inout_ PXENVIF_TRANSMITTER_FRAGMENT    Fragment,
+    _In_ SHORT                              Status
+    )
+{
+    PXENVIF_TRANSMITTER                     Transmitter;
+    PXENVIF_TRANSMITTER_PACKET              Packet;
+
+    Transmitter = Ring->Transmitter;
+
+    switch (Fragment->Type) {
+    case XENVIF_TRANSMITTER_FRAGMENT_TYPE_BUFFER: {
+        PXENVIF_TRANSMITTER_BUFFER  Buffer;
+
+        Buffer = Fragment->Context;
+        Fragment->Context = NULL;
+        Fragment->Type = XENVIF_TRANSMITTER_FRAGMENT_TYPE_INVALID;
+
+        Packet = Buffer->Context;
+        Buffer->Context = NULL;
+
+        ASSERT(Buffer->Reference != 0);
+        --Buffer->Reference;
+        __TransmitterPutBuffer(Ring, Buffer);
+
+        break;
+    }
+    case XENVIF_TRANSMITTER_FRAGMENT_TYPE_PACKET:
+        Packet = Fragment->Context;
+        Fragment->Context = NULL;
+        Fragment->Type = XENVIF_TRANSMITTER_FRAGMENT_TYPE_INVALID;
+
+        break;
+
+    case XENVIF_TRANSMITTER_FRAGMENT_TYPE_MULTICAST_CONTROL: {
+        PXENVIF_TRANSMITTER_MULTICAST_CONTROL   Control;
+
+        Control = Fragment->Context;
+        Fragment->Context = NULL;
+        Fragment->Type = XENVIF_TRANSMITTER_FRAGMENT_TYPE_INVALID;
+
+        switch (Control->Type) {
+        case XENVIF_TRANSMITTER_MULTICAST_CONTROL_TYPE_ADD:
+        case XENVIF_TRANSMITTER_MULTICAST_CONTROL_TYPE_REMOVE:
+            break;
+        default:
+            ASSERT(FALSE);
+            break;
+        }
+
+        ASSERT(Control->Reference != 0);
+        --Control->Reference;
+        __TransmitterPutMulticastControl(Ring, Control);
+
+        Packet = NULL;
+        break;
+    }
+    default:
+        ASSERT(FALSE);
+        Packet = NULL;
+        break;
+    }
+
+    Fragment->Length = 0;
+    Fragment->Offset = 0;
+
+    if (Fragment->Entry != NULL) {
+        (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
+                             &Transmitter->GnttabInterface,
+                             Ring->GnttabCache,
+                             TRUE,
+                             Fragment->Entry);
+        Fragment->Entry = NULL;
+    }
+
+    Fragment->Extra = 0;
+    __TransmitterPutFragment(Ring, Fragment);
+
+    if (Packet == NULL)
+        return;
+
+    --Packet->Reference;
+
+    if (Status != NETIF_RSP_OKAY &&
+        Packet->Completion.Status == 0) {
+        switch (Status) {
+        case NETIF_RSP_DROPPED:
+            Packet->Completion.Status = XENVIF_TRANSMITTER_PACKET_DROPPED;
+            break;
+
+        case NETIF_RSP_ERROR:
+            Packet->Completion.Status = XENVIF_TRANSMITTER_PACKET_ERROR;
+            break;
+
+        default:
+            ASSERT(FALSE);
+            break;
+        }
+    }
+
+    if (Packet->Reference != 0)
+        return;
+
+    if (Packet->Completion.Status == 0)
+        Packet->Completion.Status = XENVIF_TRANSMITTER_PACKET_OK;
+
+    __TransmitterRingCompletePacket(Ring, Packet);
+}
+
+static FORCEINLINE VOID
 __TransmitterRingFakeResponses(
     _Out_ PXENVIF_TRANSMITTER_RING  Ring
     )
@@ -2449,16 +2570,6 @@ __TransmitterRingFakeResponses(
     }
 }
 
-static FORCEINLINE VOID
-__TransmitterRingCompletePacket(
-    _Out_ PXENVIF_TRANSMITTER_RING      Ring,
-    _Out_ PXENVIF_TRANSMITTER_PACKET    Packet
-    )
-{
-    InsertTailList(&Ring->PacketComplete, &Packet->ListEntry);
-    Ring->PacketsCompleted++;
-}
-
 static DECLSPEC_NOINLINE ULONG
 TransmitterRingPoll(
     _Out_ PXENVIF_TRANSMITTER_RING  Ring
@@ -2503,7 +2614,6 @@ TransmitterRingPoll(
             netif_tx_response_t             *rsp;
             uint16_t                        id;
             PXENVIF_TRANSMITTER_FRAGMENT    Fragment;
-            PXENVIF_TRANSMITTER_PACKET      Packet;
 
             rsp = RING_GET_RESPONSE(&Ring->Front, rsp_cons);
             rsp_cons++;
@@ -2533,104 +2643,8 @@ TransmitterRingPoll(
 
             ASSERT3U(Fragment->Id, ==, id);
 
-            switch (Fragment->Type) {
-            case XENVIF_TRANSMITTER_FRAGMENT_TYPE_BUFFER: {
-                PXENVIF_TRANSMITTER_BUFFER  Buffer;
-
-                Buffer = Fragment->Context;
-                Fragment->Context = NULL;
-                Fragment->Type = XENVIF_TRANSMITTER_FRAGMENT_TYPE_INVALID;
-
-                Packet = Buffer->Context;
-                Buffer->Context = NULL;
-
-                ASSERT(Buffer->Reference != 0);
-                --Buffer->Reference;
-                __TransmitterPutBuffer(Ring, Buffer);
-
-                break;
-            }
-            case XENVIF_TRANSMITTER_FRAGMENT_TYPE_PACKET:
-                Packet = Fragment->Context;
-                Fragment->Context = NULL;
-                Fragment->Type = XENVIF_TRANSMITTER_FRAGMENT_TYPE_INVALID;
-
-                break;
-
-            case XENVIF_TRANSMITTER_FRAGMENT_TYPE_MULTICAST_CONTROL: {
-                PXENVIF_TRANSMITTER_MULTICAST_CONTROL   Control;
-
-                Control = Fragment->Context;
-                Fragment->Context = NULL;
-                Fragment->Type = XENVIF_TRANSMITTER_FRAGMENT_TYPE_INVALID;
-
-                switch (Control->Type) {
-                case XENVIF_TRANSMITTER_MULTICAST_CONTROL_TYPE_ADD:
-                case XENVIF_TRANSMITTER_MULTICAST_CONTROL_TYPE_REMOVE:
-                    break;
-                default:
-                    ASSERT(FALSE);
-                    break;
-                }
-
-                ASSERT(Control->Reference != 0);
-                --Control->Reference;
-                __TransmitterPutMulticastControl(Ring, Control);
-
-                Packet = NULL;
-                break;
-            }
-            default:
-                ASSERT(FALSE);
-                Packet = NULL;
-                break;
-            }
-
-            Fragment->Length = 0;
-            Fragment->Offset = 0;
-
-            if (Fragment->Entry != NULL) {
-                (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                                     &Transmitter->GnttabInterface,
-                                     Ring->GnttabCache,
-                                     TRUE,
-                                     Fragment->Entry);
-                Fragment->Entry = NULL;
-            }
-
             Extra = Fragment->Extra;
-            Fragment->Extra = 0;
-            __TransmitterPutFragment(Ring, Fragment);
-
-            if (Packet == NULL)
-                continue;
-
-            --Packet->Reference;
-
-            if (rsp->status != NETIF_RSP_OKAY &&
-                Packet->Completion.Status == 0) {
-                switch (rsp->status) {
-                case NETIF_RSP_DROPPED:
-                    Packet->Completion.Status = XENVIF_TRANSMITTER_PACKET_DROPPED;
-                    break;
-
-                case NETIF_RSP_ERROR:
-                    Packet->Completion.Status = XENVIF_TRANSMITTER_PACKET_ERROR;
-                    break;
-
-                default:
-                    ASSERT(FALSE);
-                    break;
-                }
-            }
-
-            if (Packet->Reference != 0)
-                continue;
-
-            if (Packet->Completion.Status == 0)
-                Packet->Completion.Status = XENVIF_TRANSMITTER_PACKET_OK;
-
-            __TransmitterRingCompletePacket(Ring, Packet);
+            __TransmitterRingCompleteFragment(Ring, Fragment, rsp->status);
         }
         ASSERT3U(Extra, ==, 0);
 
