@@ -941,6 +941,55 @@ ReceiverRingCompletePacket(
     InsertTailList(&Ring->PacketComplete, &Packet->ListEntry);
 }
 
+// Return TRUE if a large packet may be passed up as a large packet because
+// its segments meet the NDIS RSC exception rules. Return FALSE if the packet
+// must be segmented.
+//
+// The caller must have validated the packet with
+// __ReceiverRingIsValidLargePacket(), so it is an unfragmented TCP/IP packet
+// whose headers are all mapped at InfoVa. That validation also covers
+// exception 6 (IPv4 fragments).
+static BOOLEAN
+__ReceiverRingIsCoalesceable(
+    _In_ PUCHAR                 InfoVa,
+    _In_ PXENVIF_PACKET_INFO    Info
+    )
+{
+    static const UCHAR          TcpTimestampPrefix[] = {
+        TCPOPT_NOP, TCPOPT_NOP, TCPOPT_TIMESTAMP, TCPOLEN_TIMESTAMP
+    };
+    PTCP_HEADER                 TcpHeader;
+
+    // Exception 5 rejects IPv4 options and IPv6 extension headers.
+    if (Info->IpOptions.Length != 0)
+        return FALSE;
+
+    TcpHeader = (PTCP_HEADER)(InfoVa + Info->TcpHeader.Offset);
+
+    // Exception 3 permits only ACK and PSH. Exception 8 also permits ECE and
+    // CWR if they are the same in every segment. ECE is propagated to all
+    // segments, but CWR should be set only on the first segment (RFC 3168
+    // section 6.1.2), so packets with CWR need to be broken up.
+    if (TcpHeader->Flags & ~(TCP_ACK | TCP_PSH | TCP_ECE))
+        return FALSE;
+
+    // Exception 4 rejects any TCP option other than the timestamp option.
+    // Accept only the layout that RFC 7323 Appendix A recommends for non-SYN
+    // segments: two NOPs followed by the timestamp option. Segment packets
+    // with any other layout.
+    if (Info->TcpOptions.Length != 0) {
+        if (Info->TcpOptions.Length != 2 + TCPOLEN_TIMESTAMP)
+            return FALSE;
+
+        if (!RtlEqualMemory(InfoVa + Info->TcpOptions.Offset,
+                            TcpTimestampPrefix,
+                            sizeof(TcpTimestampPrefix)))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 static VOID
 ReceiverRingProcessLargePacket(
     _Out_ PXENVIF_RECEIVER_RING     Ring,
@@ -989,6 +1038,9 @@ ReceiverRingProcessLargePacket(
         ASSERT3U(IpHeader->Version, ==, 6);
         Offload = (Ring->OffloadOptions.OffloadIpVersion6LargePacket) ? TRUE : FALSE;
     }
+
+    if (Offload && !__ReceiverRingIsCoalesceable(InfoVa, Info))
+        Offload = FALSE;
 
     if (IpHeader->Version == 4) {
         USHORT  PacketLength;

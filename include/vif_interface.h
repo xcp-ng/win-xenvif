@@ -164,7 +164,14 @@ struct _XENVIF_VIF_OFFLOAD_OPTIONS_V1 {
         struct {
             /*! Insert/strip VLAN tags */
             USHORT  OffloadTagManipulation:1;
-            /*! Segment/coalesce IPv4 packets containing TCP large segments */ 
+            /*! Segment/coalesce IPv4 packets containing TCP large segments
+
+                Allow a received TCP large packet to be passed up whole, only if
+                its segments meet the RSC rules in "Exception Conditions that
+                Terminate Coalescing"
+                (https://learn.microsoft.com/en-us/windows-hardware/drivers/network/exception-conditions-that-terminate-coalescing).
+                Any other large packet is passed up as individual segments.
+            */
             USHORT  OffloadIpVersion4LargePacket:1;
             /*! Calculate/validate IPv4 header checksum */
             USHORT  OffloadIpVersion4HeaderChecksum:1;
@@ -172,7 +179,10 @@ struct _XENVIF_VIF_OFFLOAD_OPTIONS_V1 {
             USHORT  OffloadIpVersion4TcpChecksum:1;
             /*! Calculate/validate IPv4 UDP checksum */
             USHORT  OffloadIpVersion4UdpChecksum:1;
-            /*! Segment/coalesce IPv6 packets containing TCP large segments */ 
+            /*! Segment/coalesce IPv6 packets containing TCP large segments
+
+                Same rule as OffloadIpVersion4LargePacket
+            */
             USHORT  OffloadIpVersion6LargePacket:1;
             /*! Calculate/validate IPv6 TCP checksum */
             USHORT  OffloadIpVersion6TcpChecksum:1;
