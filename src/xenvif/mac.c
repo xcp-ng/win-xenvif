@@ -1110,17 +1110,7 @@ MacApplyFilters(
             break;
 
         case XENVIF_MAC_FILTER_MATCHING: {
-            PXENVIF_FRONTEND    Frontend;
-            PXENVIF_TRANSMITTER Transmitter;
             PLIST_ENTRY         ListEntry;
-
-            Frontend = Mac->Frontend;
-            Transmitter = FrontendGetTransmitter(Frontend);
-
-            if (TransmitterHasMulticastControl(Transmitter)) {
-                Allow = TRUE;
-                break;
-            }
 
             for (ListEntry = Mac->MulticastList.Flink;
                  ListEntry != &Mac->MulticastList;
