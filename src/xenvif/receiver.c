@@ -937,6 +937,77 @@ ReceiverRingCompletePacket(
     InsertTailList(&Ring->PacketComplete, &Packet->ListEntry);
 }
 
+// The TCP timestamp option on its own, either preceded by two NOPs (the
+// layout recommended by RFC 7323 Appendix A) or followed by two bytes of
+// padding.
+static BOOLEAN
+__ReceiverRingIsTcpTimestampOnly(
+    _In_reads_bytes_(Length) PUCHAR Option,
+    _In_ ULONG                      Length
+    )
+{
+    if (Length != 2 + TCPOLEN_TIMESTAMP)
+        return FALSE;
+
+    if (Option[0] == TCPOPT_NOP &&
+        Option[1] == TCPOPT_NOP &&
+        Option[2] == TCPOPT_TIMESTAMP &&
+        Option[3] == TCPOLEN_TIMESTAMP)
+        return TRUE;
+
+    if (Option[0] == TCPOPT_TIMESTAMP &&
+        Option[1] == TCPOLEN_TIMESTAMP &&
+        (Option[10] == TCPOPT_NOP || Option[10] == 0) &&
+        (Option[11] == TCPOPT_NOP || Option[11] == 0))
+        return TRUE;
+
+    return FALSE;
+}
+
+// NDIS only allows a miniport to indicate a coalesced (RSC) segment if the
+// constituent segments could have been coalesced according to "Rules for
+// Coalescing TCP/IP Packets" and "Exception Conditions that Terminate
+// Coalescing". Anything else must be segmented before it is passed up the
+// stack.
+//
+// A GSO packet is segmented by replicating its headers, so most per-segment
+// comparisons (ECN field, DF bit, TTL, timestamp value) are trivially
+// satisfied. Only the conditions that the GSO packet itself may violate are
+// checked here. The packet has already been checked by
+// __ReceiverRingIsValidLargePacket(), so it is known to be an unfragmented
+// TCP/IP packet whose headers are all present in InfoVa.
+static BOOLEAN
+__ReceiverRingIsCoalescable(
+    _In_ PUCHAR                 InfoVa,
+    _In_ PXENVIF_PACKET_INFO    Info
+    )
+{
+    PTCP_HEADER                 TcpHeader;
+
+    // No IPv4 options or IPv6 extension headers
+    if (Info->IpOptions.Length != 0)
+        return FALSE;
+
+    TcpHeader = (PTCP_HEADER)(InfoVa + Info->TcpHeader.Offset);
+
+    // Only ACK and PSH are permitted. ECE may also be present as long as it
+    // is the same in all segments, which is the case for GSO. CWR is only
+    // carried by the first segment of a GSO packet so it is not permitted.
+    if (TcpHeader->Flags & ~(TCP_ACK | TCP_PSH | TCP_ECE))
+        return FALSE;
+
+    if (!(TcpHeader->Flags & TCP_ACK))
+        return FALSE;
+
+    // The only permitted TCP option is the timestamp option
+    if (Info->TcpOptions.Length != 0 &&
+        !__ReceiverRingIsTcpTimestampOnly(InfoVa + Info->TcpOptions.Offset,
+                                          Info->TcpOptions.Length))
+        return FALSE;
+
+    return TRUE;
+}
+
 static VOID
 ReceiverRingProcessLargePacket(
     _Out_ PXENVIF_RECEIVER_RING     Ring,
@@ -985,6 +1056,9 @@ ReceiverRingProcessLargePacket(
         ASSERT3U(IpHeader->Version, ==, 6);
         Offload = (Ring->OffloadOptions.OffloadIpVersion6LargePacket) ? TRUE : FALSE;
     }
+
+    if (Offload && !__ReceiverRingIsCoalescable(InfoVa, Info))
+        Offload = FALSE;
 
     if (IpHeader->Version == 4) {
         USHORT  PacketLength;
