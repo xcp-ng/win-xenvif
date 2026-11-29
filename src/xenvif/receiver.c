@@ -1208,6 +1208,73 @@ fail1:
                                1);
 }
 
+// GSO metadata comes from the backend so it must be checked before
+// ReceiverRingProcessLargePacket() relies on it to segment the packet.
+//
+// +--------+-------+-------+--------+-------+---------------------+
+// | ethhdr | iphdr | opts  | tcphdr | opts  | payload             |
+// +--------+-------+-------+--------+-------+---------------------+
+// |<------------ Info->Length ------------->|<-- PayloadLength -->|
+//          |<---------------- IPv4 PacketLength ----------------->|
+//                  |<------------ IPv6 PayloadLength ------------>|
+//
+// The payload is split according to the IP length into segments of at
+// most MaximumSegmentSize bytes, each behind a copy of the headers:
+//
+// +--------+-------+-------+--------+-------+-------------+
+// | ethhdr | iphdr | opts  | tcphdr | opts  | payload     |
+// +--------+-------+-------+--------+-------+-------------+
+// |<------------ Info->Length ------------->|<--- MSS --->|
+// |<----------------- MaximumFrameSize ------------------>|
+static BOOLEAN
+__ReceiverRingIsValidLargePacket(
+    _In_ PXENVIF_RECEIVER_RING      Ring,
+    _In_ PXENVIF_RECEIVER_PACKET    Packet,
+    _In_ PUCHAR                     InfoVa,
+    _In_ ULONG                      PayloadLength
+    )
+{
+    PXENVIF_FRONTEND                Frontend;
+    PXENVIF_PACKET_INFO             Info;
+    uint16_t                        flags;
+    PIP_HEADER                      IpHeader;
+    ULONG                           MaximumFrameSize;
+
+    Frontend = Ring->Receiver->Frontend;
+    Info = &Packet->Info;
+    flags = (uint16_t)Packet->Flags.Value;
+
+    if (!(flags & NETRXF_csum_blank) ||
+        !(flags & NETRXF_data_validated))
+        return FALSE;
+
+    if (Info->IpHeader.Length == 0 ||
+        Info->TcpHeader.Length == 0 ||
+        Info->IsAFragment)
+        return FALSE;
+
+    MacQueryMaximumFrameSize(FrontendGetMac(Frontend), &MaximumFrameSize);
+
+    if (Info->Length + Packet->MaximumSegmentSize > MaximumFrameSize)
+        return FALSE;
+
+    IpHeader = (PIP_HEADER)(InfoVa + Info->IpHeader.Offset);
+
+    if (IpHeader->Version == 4) {
+        if ((ULONG)NTOHS(IpHeader->Version4.PacketLength) !=
+            Info->Length - Info->IpHeader.Offset + PayloadLength)
+            return FALSE;
+    } else {
+        ASSERT3U(IpHeader->Version, ==, 6);
+
+        if ((ULONG)NTOHS(IpHeader->Version6.PayloadLength) !=
+            Info->Length - Info->IpHeader.Offset - Info->IpHeader.Length + PayloadLength)
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 static VOID
 ReceiverRingProcessPacket(
     _Out_ PXENVIF_RECEIVER_RING     Ring,
@@ -1301,13 +1368,26 @@ ReceiverRingProcessPacket(
     if (!MacApplyFilters(Mac, DestinationAddress))
         goto fail3;
 
-    if (Packet->MaximumSegmentSize != 0)
+    if (Packet->MaximumSegmentSize != 0) {
+        status = STATUS_INVALID_PARAMETER;
+        if (!__ReceiverRingIsValidLargePacket(Ring,
+                                              Packet,
+                                              BaseVa,
+                                              Payload.Length)) {
+            FrontendIncrementStatistic(Frontend,
+                                       XENVIF_RECEIVER_BACKEND_ERRORS,
+                                       1);
+            goto fail4;
+        }
+
         ReceiverRingProcessLargePacket(Ring, Packet);
-    else
+    } else {
         ReceiverRingProcessStandardPacket(Ring, Packet);
+    }
 
     return;
 
+fail4:
 fail3:
     Packet->Mdl.Next = NULL;
 
@@ -2235,12 +2315,9 @@ ReceiverRingPoll(
 
                     __ReceiverRingReturnPacket(Ring, Packet, TRUE);
                 } else {
-                    if (Info & (1 << XEN_NETIF_EXTRA_TYPE_GSO)) {
-                        ASSERT(MaximumSegmentSize != 0);
-                        ASSERT(flags & NETRXF_csum_blank);
-                        ASSERT(flags & NETRXF_data_validated);
+                    // Validated by ReceiverRingProcessPacket()
+                    if (Info & (1 << XEN_NETIF_EXTRA_TYPE_GSO))
                         Packet->MaximumSegmentSize = MaximumSegmentSize;
-                    }
 
                     if (Info & (1 << XEN_NETIF_EXTRA_TYPE_HASH)) {
                         ASSERT3U(Hash.Algorithm, ==, XENVIF_PACKET_HASH_ALGORITHM_TOEPLITZ);
