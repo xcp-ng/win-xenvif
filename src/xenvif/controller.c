@@ -48,6 +48,7 @@
 #include "controller.h"
 #include "vif.h"
 #include "thread.h"
+#include "gnttab.h"
 #include "registry.h"
 #include "dbg_print.h"
 #include "assert.h"
@@ -573,11 +574,10 @@ fail10:
 fail9:
     Error("fail9\n");
 
-    (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                         &Controller->GnttabInterface,
-                         Controller->GnttabCache,
-                         TRUE,
-                         Controller->Entry);
+    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
+                                       Controller->GnttabCache,
+                                       TRUE,
+                                       Controller->Entry);
     Controller->Entry = NULL;
 
 fail8:
@@ -741,11 +741,10 @@ ControllerDisconnect(
 
     Controller->Events = 0;
 
-    (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                         &Controller->GnttabInterface,
-                         Controller->GnttabCache,
-                         TRUE,
-                         Controller->Entry);
+    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
+                                       Controller->GnttabCache,
+                                       TRUE,
+                                       Controller->Entry);
     Controller->Entry = NULL;
 
     RtlZeroMemory(&Controller->Front,
@@ -985,11 +984,10 @@ ControllerSetHashKey(
     if (!NT_SUCCESS(status))
         goto fail4;
 
-    (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                         &Controller->GnttabInterface,
-                         Controller->GnttabCache,
-                         TRUE,
-                         Entry);
+    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
+                                       Controller->GnttabCache,
+                                       TRUE,
+                                       Entry);
 
     __FreePage(Mdl);
 
@@ -1003,11 +1001,10 @@ fail4:
 fail3:
     Error("fail3\n");
 
-    (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                         &Controller->GnttabInterface,
-                         Controller->GnttabCache,
-                         TRUE,
-                         Entry);
+    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
+                                       Controller->GnttabCache,
+                                       TRUE,
+                                       Entry);
 
 fail2:
     Error("fail2\n");
@@ -1167,11 +1164,10 @@ ControllerSetHashMapping(
     if (!NT_SUCCESS(status))
         goto fail5;
 
-    (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                         &Controller->GnttabInterface,
-                         Controller->GnttabCache,
-                         TRUE,
-                         Entry);
+    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
+                                       Controller->GnttabCache,
+                                       TRUE,
+                                       Entry);
 
     __FreePage(Mdl);
 
@@ -1185,11 +1181,10 @@ fail5:
 fail4:
     Error("fail4\n");
 
-    (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                         &Controller->GnttabInterface,
-                         Controller->GnttabCache,
-                         TRUE,
-                         Entry);
+    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
+                                       Controller->GnttabCache,
+                                       TRUE,
+                                       Entry);
 
 fail3:
     Error("fail3\n");
