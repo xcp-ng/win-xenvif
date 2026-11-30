@@ -36,6 +36,9 @@
 #include <ntddk.h>
 #include <gnttab_interface.h>
 
+#include "assert.h"
+#include "util.h"
+
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __GnttabRevokeForeignAccess(
@@ -58,6 +61,136 @@ __GnttabRevokeForeignAccess(
 
         YieldProcessor();
     }
+}
+
+typedef struct _XENVIF_GNTTAB_PAGE {
+    LIST_ENTRY              ListEntry;
+    PMDL                    Mdl;
+    PXENBUS_GNTTAB_ENTRY    Entry;
+} XENVIF_GNTTAB_PAGE, *PXENVIF_GNTTAB_PAGE;
+
+#define XENVIF_GNTTAB_PAGE_TAG  'PTNG'
+
+_Check_return_
+_Ret_maybenull_
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static FORCEINLINE PXENVIF_GNTTAB_PAGE
+__GnttabAllocatePage(
+    VOID
+    )
+{
+    PXENVIF_GNTTAB_PAGE Page;
+
+    Page = __AllocatePoolWithTag(NonPagedPool,
+                                 sizeof (XENVIF_GNTTAB_PAGE),
+                                 XENVIF_GNTTAB_PAGE_TAG);
+    if (Page == NULL)
+        goto fail1;
+
+    Page->Mdl = __AllocatePage();
+    if (Page->Mdl == NULL)
+        goto fail2;
+
+    return Page;
+
+fail2:
+    __FreePoolWithTag(Page, XENVIF_GNTTAB_PAGE_TAG);
+
+fail1:
+    return NULL;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static FORCEINLINE VOID
+__GnttabFreePage(
+    _In_ _Post_ptr_invalid_ PXENVIF_GNTTAB_PAGE Page
+    )
+{
+    ASSERT3P(Page->Entry, ==, NULL);
+    ASSERT(IsZeroMemory(&Page->ListEntry, sizeof (LIST_ENTRY)));
+
+    __FreePage(Page->Mdl);
+    Page->Mdl = NULL;
+
+    ASSERT(IsZeroMemory(Page, sizeof (XENVIF_GNTTAB_PAGE)));
+    __FreePoolWithTag(Page, XENVIF_GNTTAB_PAGE_TAG);
+}
+
+// Returns TRUE if the page was deferred.
+_Check_return_
+_IRQL_requires_(DISPATCH_LEVEL)
+static FORCEINLINE BOOLEAN
+__GnttabReleasePage(
+    _In_ PXENBUS_GNTTAB_INTERFACE   GnttabInterface,
+    _In_ PXENBUS_GNTTAB_CACHE       Cache,
+    _In_ BOOLEAN                    Locked,
+    _In_ _Post_ptr_invalid_ PXENVIF_GNTTAB_PAGE Page,
+    _Inout_ PLIST_ENTRY             Deferred
+    )
+{
+    NTSTATUS                        status;
+
+    if (Page->Entry != NULL) {
+        status = XENBUS_GNTTAB(TryRevokeForeignAccess,
+                               GnttabInterface,
+                               Cache,
+                               Locked,
+                               Page->Entry);
+        if (!NT_SUCCESS(status)) {
+            InsertTailList(Deferred, &Page->ListEntry);
+            return TRUE;
+        }
+
+        Page->Entry = NULL;
+    }
+
+    __GnttabFreePage(Page);
+    return FALSE;
+}
+
+// Returns the number of pages freed.
+_IRQL_requires_(DISPATCH_LEVEL)
+static FORCEINLINE ULONG
+__GnttabReclaimPages(
+    _In_ PXENBUS_GNTTAB_INTERFACE   GnttabInterface,
+    _In_ PXENBUS_GNTTAB_CACHE       Cache,
+    _In_ BOOLEAN                    Locked,
+    _Inout_ PLIST_ENTRY             Deferred
+    )
+{
+    PLIST_ENTRY                     ListEntry;
+    ULONG                           Count;
+
+    Count = 0;
+
+    ListEntry = Deferred->Flink;
+    while (ListEntry != Deferred) {
+        PLIST_ENTRY         Next = ListEntry->Flink;
+        PXENVIF_GNTTAB_PAGE Page;
+        NTSTATUS            status;
+
+        Page = CONTAINING_RECORD(ListEntry, XENVIF_GNTTAB_PAGE, ListEntry);
+        ASSERT(Page->Entry != NULL);
+
+        status = XENBUS_GNTTAB(TryRevokeForeignAccess,
+                               GnttabInterface,
+                               Cache,
+                               Locked,
+                               Page->Entry);
+        if (NT_SUCCESS(status)) {
+            RemoveEntryList(ListEntry);
+            RtlZeroMemory(ListEntry, sizeof (LIST_ENTRY));
+
+            Page->Entry = NULL;
+            __GnttabFreePage(Page);
+
+            Count++;
+        }
+
+        ListEntry = Next;
+    }
+
+    return Count;
 }
 
 #endif  // _XENVIF_GNTTAB_H
