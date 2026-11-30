@@ -94,6 +94,9 @@ typedef struct _XENVIF_RECEIVER_RING {
     LIST_ENTRY                  DeferredPages;
     ULONG                       PagesDeferred;
     ULONG                       PagesReclaimed;
+    LIST_ENTRY                  DeferredFragments;
+    ULONG                       FragmentsDeferred;
+    ULONG                       FragmentsReclaimed;
     PXENBUS_EVTCHN_CHANNEL      Channel;
     KDPC                        PollDpc;
     ULONG                       PollDpcs;
@@ -1989,6 +1992,41 @@ __ReceiverRingReturnPacket(
     }
 }
 
+// Returns FALSE if the fragment was deferred.
+_Check_return_
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static BOOLEAN
+__ReceiverRingRevokeFragment(
+    _Inout_ PXENVIF_RECEIVER_RING       Ring,
+    _Inout_ PXENVIF_RECEIVER_FRAGMENT   Fragment
+    )
+{
+    PXENVIF_RECEIVER                    Receiver;
+    NTSTATUS                            status;
+
+    Receiver = Ring->Receiver;
+
+    ASSERT3P(Fragment->Entry, !=, NULL);
+    ASSERT3P(Fragment->Context, !=, NULL);
+
+    status = XENBUS_GNTTAB(TryRevokeForeignAccess,
+                           &Receiver->GnttabInterface,
+                           Ring->GnttabCache,
+                           TRUE,
+                           Fragment->Entry);
+    if (!NT_SUCCESS(status)) {
+        ASSERT(IsZeroMemory(&Fragment->ListEntry, sizeof (LIST_ENTRY)));
+        InsertTailList(&Ring->DeferredFragments, &Fragment->ListEntry);
+
+        Ring->FragmentsDeferred++;
+        return FALSE;
+    }
+
+    Fragment->Entry = NULL;
+    return TRUE;
+}
+
 _Requires_lock_held_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
@@ -2016,16 +2054,13 @@ __ReceiverRingEmpty(
         --Ring->RequestsPosted;
         --Ring->RequestsPushed;
 
+        if (!__ReceiverRingRevokeFragment(Ring, Fragment))
+            continue;
+
         Mdl = Fragment->Context;
         Fragment->Context = NULL;
 
-        ASSERT3P(Fragment->Entry, !=, NULL);
-
-        (VOID) __GnttabRevokeForeignAccess(&Receiver->GnttabInterface,
-                                           Ring->GnttabCache,
-                                           TRUE,
-                                           Fragment->Entry);
-        Fragment->Entry = NULL;
+        ASSERT(Mdl != NULL);
 
         __ReceiverRingPutFragment(Ring, Fragment);
 
@@ -2099,6 +2134,12 @@ ReceiverRingDebugCallback(
                  "PagesDeferred = %lu PagesReclaimed = %lu\n",
                  Ring->PagesDeferred,
                  Ring->PagesReclaimed);
+
+    XENBUS_DEBUG(Printf,
+                 &Receiver->DebugInterface,
+                 "FragmentsDeferred = %lu FragmentsReclaimed = %lu\n",
+                 Ring->FragmentsDeferred,
+                 Ring->FragmentsReclaimed);
 }
 
 static FORCEINLINE VOID
@@ -2206,20 +2247,29 @@ ReceiverRingPoll(
 
             ASSERT(Fragment != NULL);
 
-            Mdl = Fragment->Context;
-            Fragment->Context = NULL;
+            if (__ReceiverRingRevokeFragment(Ring, Fragment)) {
+                Mdl = Fragment->Context;
+                Fragment->Context = NULL;
 
-            (VOID) __GnttabRevokeForeignAccess(&Receiver->GnttabInterface,
-                                               Ring->GnttabCache,
-                                               TRUE,
-                                               Fragment->Entry);
-            Fragment->Entry = NULL;
+                __ReceiverRingPutFragment(Ring, Fragment);
 
-            __ReceiverRingPutFragment(Ring, Fragment);
+                ASSERT(Mdl != NULL);
+            } else {
+                Error = TRUE;
+                Mdl = NULL;
+            }
 
-            ASSERT(Mdl != NULL);
+            if (Mdl == NULL) {
+                if (Extra) {
+                    struct netif_extra_info *extra;
 
-            if (Extra) {
+                    extra = (struct netif_extra_info *)rsp;
+                    Extra = (extra->flags & XEN_NETIF_EXTRA_FLAG_MORE) ? TRUE : FALSE;
+                } else {
+                    EOP = (~rsp->flags & NETRXF_more_data) ? TRUE : FALSE;
+                    Extra = (rsp->flags & NETRXF_extra_info) ? TRUE : FALSE;
+                }
+            } else if (Extra) {
                 struct netif_extra_info *extra;
 
                 __ReceiverRingPutMdl(Ring, Mdl, TRUE);
@@ -2321,14 +2371,15 @@ ReceiverRingPoll(
             }
 
             if (EOP && !Extra) {
-                ASSERT(Packet != NULL);
+                ASSERT(IMPLY(Packet == NULL, Error));
 
                 if (Error) {
                     FrontendIncrementStatistic(Frontend,
                                                XENVIF_RECEIVER_BACKEND_ERRORS,
                                                1);
 
-                    __ReceiverRingReturnPacket(Ring, Packet, TRUE);
+                    if (Packet != NULL)
+                        __ReceiverRingReturnPacket(Ring, Packet, TRUE);
                 } else {
                     // Validated by ReceiverRingProcessPacket()
                     if (Info & (1 << XEN_NETIF_EXTRA_TYPE_GSO))
@@ -2583,6 +2634,7 @@ __ReceiverRingInitialize(
 
     InitializeListHead(&(*Ring)->PacketComplete);
     InitializeListHead(&(*Ring)->DeferredPages);
+    InitializeListHead(&(*Ring)->DeferredFragments);
 
     KeInitializeDpc(&(*Ring)->PollDpc, ReceiverRingPollDpc, *Ring);
 
@@ -2678,6 +2730,7 @@ fail3:
 
     RtlZeroMemory(&(*Ring)->PollDpc, sizeof (KDPC));
 
+    RtlZeroMemory(&(*Ring)->DeferredFragments, sizeof (LIST_ENTRY));
     RtlZeroMemory(&(*Ring)->DeferredPages, sizeof (LIST_ENTRY));
     RtlZeroMemory(&(*Ring)->PacketComplete, sizeof (LIST_ENTRY));
 
@@ -2788,7 +2841,8 @@ __ReceiverRingIsDeferring(
     _In_ PXENVIF_RECEIVER_RING  Ring
     )
 {
-    return !IsListEmpty(&Ring->DeferredPages);
+    return !IsListEmpty(&Ring->DeferredPages) ||
+           !IsListEmpty(&Ring->DeferredFragments);
 }
 
 _Requires_lock_not_held_(Ring->Lock)
@@ -2856,8 +2910,11 @@ __ReceiverRingReclaim(
     )
 {
     PXENVIF_RECEIVER                Receiver;
+    PLIST_ENTRY                     ListEntry;
+    BOOLEAN                         Reclaimed;
 
     Receiver = Ring->Receiver;
+    Reclaimed = FALSE;
 
     if (!IsListEmpty(&Ring->DeferredPages))
         Ring->PagesReclaimed +=
@@ -2865,6 +2922,52 @@ __ReceiverRingReclaim(
                                  Ring->GnttabCache,
                                  TRUE,
                                  &Ring->DeferredPages);
+
+    ListEntry = Ring->DeferredFragments.Flink;
+    while (ListEntry != &Ring->DeferredFragments) {
+        PLIST_ENTRY                 Next = ListEntry->Flink;
+        PXENVIF_RECEIVER_FRAGMENT   Fragment;
+        PMDL                        Mdl;
+        NTSTATUS                    status;
+
+        Fragment = CONTAINING_RECORD(ListEntry,
+                                     XENVIF_RECEIVER_FRAGMENT,
+                                     ListEntry);
+        ASSERT(Fragment->Entry != NULL);
+
+        status = XENBUS_GNTTAB(TryRevokeForeignAccess,
+                               &Receiver->GnttabInterface,
+                               Ring->GnttabCache,
+                               TRUE,
+                               Fragment->Entry);
+        if (NT_SUCCESS(status)) {
+            RemoveEntryList(ListEntry);
+            RtlZeroMemory(ListEntry, sizeof (LIST_ENTRY));
+
+            Fragment->Entry = NULL;
+
+            Mdl = Fragment->Context;
+            Fragment->Context = NULL;
+
+            ASSERT(Mdl != NULL);
+
+            __ReceiverRingPutFragment(Ring, Fragment);
+            __ReceiverRingPutMdl(Ring, Mdl, TRUE);
+
+            Ring->FragmentsReclaimed++;
+            Reclaimed = TRUE;
+        }
+
+        ListEntry = Next;
+    }
+
+    if (Reclaimed &&
+        Ring->Enabled &&
+        __ReceiverRingIsStopped(Ring) &&
+        NT_SUCCESS(ReceiverRingFill(Ring))) {
+        __ReceiverRingStart(Ring);
+        __ReceiverRingTrigger(Ring, TRUE);
+    }
 
     return __ReceiverRingIsDeferring(Ring);
 }
@@ -3206,10 +3309,13 @@ __ReceiverRingTeardown(
     Frontend = Receiver->Frontend;
 
     BUG_ON(__ReceiverRingIsDeferring(Ring));
+    RtlZeroMemory(&Ring->DeferredFragments, sizeof (LIST_ENTRY));
     RtlZeroMemory(&Ring->DeferredPages, sizeof (LIST_ENTRY));
 
     ASSERT3P(Ring->GnttabCache, ==, NULL);
 
+    Ring->FragmentsDeferred = 0;
+    Ring->FragmentsReclaimed = 0;
     Ring->PagesDeferred = 0;
     Ring->PagesReclaimed = 0;
 
