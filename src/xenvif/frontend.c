@@ -3062,6 +3062,9 @@ __FrontendReclaim(
     if (ReceiverReclaim(__FrontendGetReceiver(Frontend)))
         Deferring = TRUE;
 
+    if (TransmitterReclaim(__FrontendGetTransmitter(Frontend)))
+        Deferring = TRUE;
+
     return Deferring;
 }
 

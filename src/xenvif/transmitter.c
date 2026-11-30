@@ -177,10 +177,12 @@ typedef struct _XENVIF_TRANSMITTER_RING {
     PXENBUS_GNTTAB_CACHE            GnttabCache;
     PXENBUS_RANGE_SET               RangeSet;
     PXENBUS_CACHE                   RequestCache;
-    PMDL                            Mdl;
+    PXENVIF_GNTTAB_PAGE             Page;
     netif_tx_front_ring_t           Front;
     netif_tx_sring_t                *Shared;
-    PXENBUS_GNTTAB_ENTRY            Entry;
+    LIST_ENTRY                      DeferredPages;
+    ULONG                           PagesDeferred;
+    ULONG                           PagesReclaimed;
     PXENBUS_EVTCHN_CHANNEL          Channel;
     KDPC                            PollDpc;
     ULONG                           PollDpcs;
@@ -785,6 +787,12 @@ TransmitterRingDebugCallback(
                      Ring->Events,
                      Ring->PollDpcs);
     }
+
+    XENBUS_DEBUG(Printf,
+                 &Transmitter->DebugInterface,
+                 "PagesDeferred = %lu PagesReclaimed = %lu\n",
+                 Ring->PagesDeferred,
+                 Ring->PagesReclaimed);
 }
 
 static BOOLEAN
@@ -3436,6 +3444,7 @@ __TransmitterRingInitialize(
     InitializeListHead(&(*Ring)->PacketQueue);
     InitializeListHead(&(*Ring)->RequestQueue);
     InitializeListHead(&(*Ring)->PacketComplete);
+    InitializeListHead(&(*Ring)->DeferredPages);
 
     KeInitializeDpc(&(*Ring)->PollDpc, TransmitterRingPollDpc, *Ring);
 
@@ -3646,6 +3655,7 @@ fail3:
 
     RtlZeroMemory(&(*Ring)->PollDpc, sizeof (KDPC));
 
+    RtlZeroMemory(&(*Ring)->DeferredPages, sizeof (LIST_ENTRY));
     RtlZeroMemory(&(*Ring)->PacketComplete, sizeof (LIST_ENTRY));
     RtlZeroMemory(&(*Ring)->RequestQueue, sizeof (LIST_ENTRY));
     RtlZeroMemory(&(*Ring)->PacketQueue, sizeof (LIST_ENTRY));
@@ -3727,6 +3737,14 @@ fail1:
     return status;
 }
 
+static FORCEINLINE BOOLEAN
+__TransmitterRingIsDeferring(
+    _In_ PXENVIF_TRANSMITTER_RING   Ring
+    )
+{
+    return !IsListEmpty(&Ring->DeferredPages);
+}
+
 _Requires_lock_not_held_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static VOID
@@ -3738,12 +3756,71 @@ __TransmitterRingDestroyGnttabCache(
 
     Transmitter = Ring->Transmitter;
 
+    ASSERT(!__TransmitterRingIsDeferring(Ring));
+
     XENBUS_GNTTAB(DestroyCache,
                   &Transmitter->GnttabInterface,
                   Ring->GnttabCache);
     Ring->GnttabCache = NULL;
 
     XENBUS_GNTTAB(Release, &Transmitter->GnttabInterface);
+}
+
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static VOID
+__TransmitterRingReleaseRing(
+    _Inout_ PXENVIF_TRANSMITTER_RING    Ring
+    )
+{
+    PXENVIF_TRANSMITTER                 Transmitter;
+    PXENVIF_FRONTEND                    Frontend;
+    PXENVIF_GNTTAB_PAGE                 Page;
+
+    Transmitter = Ring->Transmitter;
+    Frontend = Transmitter->Frontend;
+
+    RtlZeroMemory(&Ring->Front, sizeof (netif_tx_front_ring_t));
+    RtlZeroMemory(Ring->Shared, PAGE_SIZE);
+
+    Ring->Shared = NULL;
+
+    Page = Ring->Page;
+    Ring->Page = NULL;
+
+    if (__GnttabReleasePage(&Transmitter->GnttabInterface,
+                            Ring->GnttabCache,
+                            TRUE,
+                            Page,
+                            &Ring->DeferredPages)) {
+        Warning("%s[%u]: deferring ring page\n",
+                FrontendGetPath(Frontend),
+                Ring->Index);
+
+        Ring->PagesDeferred++;
+    }
+}
+
+// Returns TRUE if grants are still deferred.
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static BOOLEAN
+__TransmitterRingReclaim(
+    _Inout_ PXENVIF_TRANSMITTER_RING    Ring
+    )
+{
+    PXENVIF_TRANSMITTER                 Transmitter;
+
+    Transmitter = Ring->Transmitter;
+
+    if (!IsListEmpty(&Ring->DeferredPages))
+        Ring->PagesReclaimed +=
+            __GnttabReclaimPages(&Transmitter->GnttabInterface,
+                                 Ring->GnttabCache,
+                                 TRUE,
+                                 &Ring->DeferredPages);
+
+    return __TransmitterRingIsDeferring(Ring);
 }
 
 _IRQL_requires_(DISPATCH_LEVEL)
@@ -3754,6 +3831,7 @@ __TransmitterRingConnect(
 {
     PXENVIF_TRANSMITTER             Transmitter;
     PXENVIF_FRONTEND                Frontend;
+    PMDL                            Mdl;
     PFN_NUMBER                      Pfn;
     CHAR                            Name[MAXNAMELEN];
     PROCESSOR_NUMBER                ProcNumber;
@@ -3770,30 +3848,32 @@ __TransmitterRingConnect(
             goto fail1;
     }
 
-    Ring->Mdl = __AllocatePage();
+    Ring->Page = __GnttabAllocatePage();
 
     status = STATUS_NO_MEMORY;
-    if (Ring->Mdl == NULL)
+    if (Ring->Page == NULL)
         goto fail2;
 
-    ASSERT(Ring->Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
-    Ring->Shared = Ring->Mdl->MappedSystemVa;
+    Mdl = Ring->Page->Mdl;
+
+    ASSERT(Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
+    Ring->Shared = Mdl->MappedSystemVa;
     ASSERT(Ring->Shared != NULL);
 
     SHARED_RING_INIT(Ring->Shared);
     FRONT_RING_INIT(&Ring->Front, Ring->Shared, PAGE_SIZE);
     ASSERT3P(Ring->Front.sring, ==, Ring->Shared);
 
-    Pfn = MmGetMdlPfnArray(Ring->Mdl)[0];
+    Pfn = MmGetMdlPfnArray(Mdl)[0];
 
     status = XENBUS_GNTTAB(PermitForeignAccess,
                            &Transmitter->GnttabInterface,
                            Ring->GnttabCache,
-                           TRUE,
+                           FALSE,
                            FrontendGetBackendDomain(Frontend),
                            Pfn,
                            FALSE,
-                           &Ring->Entry);
+                           &Ring->Page->Entry);
     if (!NT_SUCCESS(status))
         goto fail3;
 
@@ -3866,21 +3946,12 @@ fail5:
 fail4:
     Error("fail4\n");
 
-    (VOID) __GnttabRevokeForeignAccess(&Transmitter->GnttabInterface,
-                                       Ring->GnttabCache,
-                                       TRUE,
-                                       Ring->Entry);
-    Ring->Entry = NULL;
-
 fail3:
     Error("fail3\n");
 
-    RtlZeroMemory(&Ring->Front, sizeof (netif_tx_front_ring_t));
-    RtlZeroMemory(Ring->Shared, PAGE_SIZE);
-
-    Ring->Shared = NULL;
-    __FreePage(Ring->Mdl);
-    Ring->Mdl = NULL;
+    __TransmitterRingAcquireLock(Ring);
+    __TransmitterRingReleaseRing(Ring);
+    __TransmitterRingReleaseLock(Ring);
 
 fail2:
     Error("fail2\n");
@@ -3919,7 +3990,7 @@ __TransmitterRingStoreWrite(
                           "%u",
                           XENBUS_GNTTAB(GetReference,
                                         &Transmitter->GnttabInterface,
-                                        Ring->Entry));
+                                        Ring->Page->Entry));
     if (!NT_SUCCESS(status))
         goto fail1;
 
@@ -4139,18 +4210,9 @@ __TransmitterRingDisconnect(
                  Ring->DebugCallback);
     Ring->DebugCallback = NULL;
 
-    (VOID) __GnttabRevokeForeignAccess(&Transmitter->GnttabInterface,
-                                       Ring->GnttabCache,
-                                       TRUE,
-                                       Ring->Entry);
-    Ring->Entry = NULL;
-
-    RtlZeroMemory(&Ring->Front, sizeof (netif_tx_front_ring_t));
-    RtlZeroMemory(Ring->Shared, PAGE_SIZE);
-
-    Ring->Shared = NULL;
-    __FreePage(Ring->Mdl);
-    Ring->Mdl = NULL;
+    __TransmitterRingAcquireLock(Ring);
+    __TransmitterRingReleaseRing(Ring);
+    __TransmitterRingReleaseLock(Ring);
 
 }
 
@@ -4166,7 +4228,13 @@ __TransmitterRingTeardown(
     Transmitter = Ring->Transmitter;
     Frontend = Transmitter->Frontend;
 
+    BUG_ON(__TransmitterRingIsDeferring(Ring));
+    RtlZeroMemory(&Ring->DeferredPages, sizeof (LIST_ENTRY));
+
     ASSERT3P(Ring->GnttabCache, ==, NULL);
+
+    Ring->PagesDeferred = 0;
+    Ring->PagesReclaimed = 0;
 
     Ring->PollDpcs = 0;
 
@@ -5035,6 +5103,37 @@ TransmitterDisconnect(
 }
 
 _IRQL_requires_(DISPATCH_LEVEL)
+BOOLEAN
+TransmitterReclaim(
+    _In_ PXENVIF_TRANSMITTER    Transmitter
+    )
+{
+    PXENVIF_FRONTEND            Frontend;
+    ULONG                       Index;
+    BOOLEAN                     Deferring;
+
+    Frontend = Transmitter->Frontend;
+
+    Deferring = FALSE;
+
+    for (Index = 0; Index < FrontendGetMaxQueues(Frontend); Index++) {
+        PXENVIF_TRANSMITTER_RING    Ring = Transmitter->Ring[Index];
+
+        if (!__TransmitterRingIsDeferring(Ring))
+            continue;
+
+        __TransmitterRingAcquireLock(Ring);
+
+        if (__TransmitterRingReclaim(Ring))
+            Deferring = TRUE;
+
+        __TransmitterRingReleaseLock(Ring);
+    }
+
+    return Deferring;
+}
+
+_IRQL_requires_(DISPATCH_LEVEL)
 VOID
 TransmitterD0ToD3(
     _In_ PXENVIF_TRANSMITTER    Transmitter
@@ -5044,6 +5143,8 @@ TransmitterD0ToD3(
     ULONG                       Index;
 
     Frontend = Transmitter->Frontend;
+
+    BUG_ON(TransmitterReclaim(Transmitter));
 
     for (Index = 0; Index < FrontendGetMaxQueues(Frontend); Index++) {
         PXENVIF_TRANSMITTER_RING    Ring = Transmitter->Ring[Index];
