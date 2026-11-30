@@ -3050,9 +3050,18 @@ FrontendD0ToD3(
     _In_ PXENVIF_FRONTEND   Frontend
     )
 {
-    UNREFERENCED_PARAMETER(Frontend);
+    KIRQL                   Irql;
 
     ASSERT3U(KeGetCurrentIrql(), ==, PASSIVE_LEVEL);
+
+    KeAcquireSpinLock(&Frontend->Lock, &Irql);
+
+    ASSERT(Frontend->State == FRONTEND_CLOSED ||
+           Frontend->State == FRONTEND_UNKNOWN);
+
+    ControllerD0ToD3(__FrontendGetController(Frontend));
+
+    KeReleaseSpinLock(&Frontend->Lock, Irql);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
