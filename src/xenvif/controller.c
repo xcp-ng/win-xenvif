@@ -966,7 +966,7 @@ ControllerSetHashKey(
                            TRUE,
                            FrontendGetBackendDomain(Frontend),
                            Pfn,
-                           FALSE,
+                           TRUE,
                            &Entry);
     if (!NT_SUCCESS(status))
         goto fail2;
@@ -1148,7 +1148,7 @@ ControllerSetHashMapping(
                            TRUE,
                            FrontendGetBackendDomain(Frontend),
                            Pfn,
-                           FALSE,
+                           TRUE,
                            &Entry);
     if (!NT_SUCCESS(status))
         goto fail3;
