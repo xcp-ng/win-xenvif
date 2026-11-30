@@ -81,6 +81,7 @@ struct _XENVIF_FRONTEND {
     KSPIN_LOCK                  Lock;
     PXENVIF_THREAD              EjectThread;
     KEVENT                      EjectEvent;
+    PXENVIF_THREAD              ReclaimThread;
 
     PCHAR                       BackendPath;
     USHORT                      BackendDomain;
@@ -3044,15 +3045,97 @@ FrontendSuspend(
     Trace("<====\n");
 }
 
+// Returns TRUE if grants are still deferred.
+_IRQL_requires_(DISPATCH_LEVEL)
+static BOOLEAN
+__FrontendReclaim(
+    _In_ PXENVIF_FRONTEND   Frontend
+    )
+{
+    UNREFERENCED_PARAMETER(Frontend);
+
+    // Nothing is deferred yet
+    return FALSE;
+}
+
+#define XENVIF_FRONTEND_RECLAIM_PERIOD  TIME_MS(1000)
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+FrontendReclaim(
+    _In_ PXENVIF_THREAD     Self,
+    _In_ PVOID              Context
+    )
+{
+    PXENVIF_FRONTEND        Frontend = Context;
+    LARGE_INTEGER           Timeout;
+
+    Trace("%s: ====>\n", __FrontendGetPath(Frontend));
+
+    Timeout.QuadPart = TIME_RELATIVE(XENVIF_FRONTEND_RECLAIM_PERIOD);
+
+    for (;;) {
+        PKEVENT Event;
+        BOOLEAN Deferring;
+        KIRQL   Irql;
+
+        Event = ThreadGetEvent(Self);
+
+        (VOID) KeWaitForSingleObject(Event,
+                                     Executive,
+                                     KernelMode,
+                                     FALSE,
+                                     &Timeout);
+        KeClearEvent(Event);
+
+        if (ThreadIsAlerted(Self))
+            break;
+
+        KeRaiseIrql(DISPATCH_LEVEL, &Irql);
+        Deferring = __FrontendReclaim(Frontend);
+        KeLowerIrql(Irql);
+
+        if (Deferring)
+            Trace("%s: grants outstanding\n", __FrontendGetPath(Frontend));
+    }
+
+    Trace("%s: <====\n", __FrontendGetPath(Frontend));
+
+    return STATUS_SUCCESS;
+}
+
+#define XENVIF_FRONTEND_D0TOD3_RECLAIM_PERIOD   TIME_MS(100)
+
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 FrontendD0ToD3(
     _In_ PXENVIF_FRONTEND   Frontend
     )
 {
+    LARGE_INTEGER           Timeout;
+    ULONG                   Count;
     KIRQL                   Irql;
 
     ASSERT3U(KeGetCurrentIrql(), ==, PASSIVE_LEVEL);
+
+    Timeout.QuadPart = TIME_RELATIVE(XENVIF_FRONTEND_D0TOD3_RECLAIM_PERIOD);
+
+    for (Count = 0; ; Count++) {
+        BOOLEAN Deferring;
+
+        KeRaiseIrql(DISPATCH_LEVEL, &Irql);
+        Deferring = __FrontendReclaim(Frontend);
+        KeLowerIrql(Irql);
+
+        if (!Deferring)
+            break;
+
+        if (Count % 100 == 0)
+            Warning("%s: waiting for the backend to release grants\n",
+                    __FrontendGetPath(Frontend));
+
+        (VOID) KeDelayExecutionThread(KernelMode, FALSE, &Timeout);
+    }
 
     KeAcquireSpinLock(&Frontend->Lock, &Irql);
 
@@ -3181,9 +3264,21 @@ FrontendInitialize(
     if ((*Frontend)->Statistics == NULL)
         goto fail12;
 
+    status = ThreadCreate(FrontendReclaim,
+                          *Frontend,
+                          &(*Frontend)->ReclaimThread);
+    if (!NT_SUCCESS(status))
+        goto fail13;
+
     Trace("<====\n");
 
     return STATUS_SUCCESS;
+
+fail13:
+    Error("fail13\n");
+
+    __FrontendFree((*Frontend)->Statistics);
+    (*Frontend)->Statistics = NULL;
 
 fail12:
     Error("fail12\n");
@@ -3287,6 +3382,10 @@ FrontendTeardown(
     ASSERT3U(KeGetCurrentIrql(), ==, PASSIVE_LEVEL);
 
     ASSERT(Frontend->State == FRONTEND_UNKNOWN);
+
+    ThreadAlert(Frontend->ReclaimThread);
+    ThreadJoin(Frontend->ReclaimThread);
+    Frontend->ReclaimThread = NULL;
 
     __FrontendFree(Frontend->Statistics);
     Frontend->Statistics = NULL;
