@@ -1033,6 +1033,7 @@ PdoSuspendCallbackLate(
 }
 
 // This function must not touch pageable code or data
+_IRQL_requires_(PASSIVE_LEVEL)
 static DECLSPEC_NOINLINE NTSTATUS
 PdoD3ToD0(
     _In_ PXENVIF_PDO    Pdo
@@ -1081,10 +1082,13 @@ fail1:
 
     KeLowerIrql(Irql);
 
+    FrontendD0ToD3(__PdoGetFrontend(Pdo));
+
     return status;
 }
 
 // This function must not touch pageable code or data
+_IRQL_requires_(PASSIVE_LEVEL)
 static DECLSPEC_NOINLINE VOID
 PdoD0ToD3(
     _Out_ PXENVIF_PDO   Pdo
@@ -1106,6 +1110,8 @@ PdoD0ToD3(
     XENBUS_SUSPEND(Release, &Pdo->SuspendInterface);
 
     KeLowerIrql(Irql);
+
+    FrontendD0ToD3(__PdoGetFrontend(Pdo));
 }
 
 // This function must not touch pageable code or data
