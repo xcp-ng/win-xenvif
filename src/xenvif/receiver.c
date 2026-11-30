@@ -54,6 +54,7 @@
 #include "vif.h"
 #include "receiver.h"
 #include "thread.h"
+#include "gnttab.h"
 #include "driver.h"
 #include "dbg_print.h"
 #include "assert.h"
@@ -2011,11 +2012,10 @@ __ReceiverRingEmpty(
 
         ASSERT3P(Fragment->Entry, !=, NULL);
 
-        (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                             &Receiver->GnttabInterface,
-                             Ring->GnttabCache,
-                             TRUE,
-                             Fragment->Entry);
+        (VOID) __GnttabRevokeForeignAccess(&Receiver->GnttabInterface,
+                                           Ring->GnttabCache,
+                                           TRUE,
+                                           Fragment->Entry);
         Fragment->Entry = NULL;
 
         __ReceiverRingPutFragment(Ring, Fragment);
@@ -2193,11 +2193,10 @@ ReceiverRingPoll(
             Mdl = Fragment->Context;
             Fragment->Context = NULL;
 
-            (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                                 &Receiver->GnttabInterface,
-                                 Ring->GnttabCache,
-                                 TRUE,
-                                 Fragment->Entry);
+            (VOID) __GnttabRevokeForeignAccess(&Receiver->GnttabInterface,
+                                               Ring->GnttabCache,
+                                               TRUE,
+                                               Fragment->Entry);
             Fragment->Entry = NULL;
 
             __ReceiverRingPutFragment(Ring, Fragment);
@@ -2843,11 +2842,10 @@ fail6:
 fail5:
     Error("fail5\n");
 
-    (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                         &Receiver->GnttabInterface,
-                         Ring->GnttabCache,
-                         TRUE,
-                         Ring->Entry);
+    (VOID) __GnttabRevokeForeignAccess(&Receiver->GnttabInterface,
+                                       Ring->GnttabCache,
+                                       TRUE,
+                                       Ring->Entry);
     Ring->Entry = NULL;
 
 fail4:
@@ -3058,11 +3056,10 @@ __ReceiverRingDisconnect(
                  Ring->DebugCallback);
     Ring->DebugCallback = NULL;
 
-    (VOID) XENBUS_GNTTAB(RevokeForeignAccess,
-                         &Receiver->GnttabInterface,
-                         Ring->GnttabCache,
-                         TRUE,
-                         Ring->Entry);
+    (VOID) __GnttabRevokeForeignAccess(&Receiver->GnttabInterface,
+                                       Ring->GnttabCache,
+                                       TRUE,
+                                       Ring->Entry);
     Ring->Entry = NULL;
 
     RtlZeroMemory(&Ring->Front, sizeof (netif_rx_front_ring_t));
