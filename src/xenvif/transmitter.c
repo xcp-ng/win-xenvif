@@ -155,6 +155,7 @@ typedef struct _XENVIF_TRANSMITTER_FRAGMENT {
     ULONG                               Offset;
     ULONG                               Length;
     ULONG                               Extra;
+    SHORT                               Status;
 } XENVIF_TRANSMITTER_FRAGMENT, *PXENVIF_TRANSMITTER_FRAGMENT;
 
 #define XENVIF_TRANSMITTER_MAXIMUM_FRAGMENT_ID  0x03FF
@@ -183,6 +184,9 @@ typedef struct _XENVIF_TRANSMITTER_RING {
     LIST_ENTRY                      DeferredPages;
     ULONG                           PagesDeferred;
     ULONG                           PagesReclaimed;
+    LIST_ENTRY                      DeferredFragments;
+    ULONG                           FragmentsDeferred;
+    ULONG                           FragmentsReclaimed;
     PXENBUS_EVTCHN_CHANNEL          Channel;
     KDPC                            PollDpc;
     ULONG                           PollDpcs;
@@ -636,6 +640,7 @@ __TransmitterPutFragment(
     ASSERT3P(Fragment->Context, ==, NULL);
     ASSERT3P(Fragment->Entry, ==, NULL);
     ASSERT3U(Fragment->Extra, ==, 0);
+    ASSERT3U(Fragment->Status, ==, 0);
 
     XENBUS_CACHE(Put,
                  &Transmitter->CacheInterface,
@@ -793,6 +798,12 @@ TransmitterRingDebugCallback(
                  "PagesDeferred = %lu PagesReclaimed = %lu\n",
                  Ring->PagesDeferred,
                  Ring->PagesReclaimed);
+
+    XENBUS_DEBUG(Printf,
+                 &Transmitter->DebugInterface,
+                 "FragmentsDeferred = %lu FragmentsReclaimed = %lu\n",
+                 Ring->FragmentsDeferred,
+                 Ring->FragmentsReclaimed);
 }
 
 static BOOLEAN
@@ -2397,16 +2408,15 @@ __TransmitterRingCompletePacket(
 _Requires_lock_held_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
-__TransmitterRingCompleteFragment(
+__TransmitterRingReleaseFragment(
     _Inout_ PXENVIF_TRANSMITTER_RING        Ring,
     _Inout_ PXENVIF_TRANSMITTER_FRAGMENT    Fragment,
     _In_ SHORT                              Status
     )
 {
-    PXENVIF_TRANSMITTER                     Transmitter;
     PXENVIF_TRANSMITTER_PACKET              Packet;
 
-    Transmitter = Ring->Transmitter;
+    ASSERT3P(Fragment->Entry, ==, NULL);
 
     switch (Fragment->Type) {
     case XENVIF_TRANSMITTER_FRAGMENT_TYPE_BUFFER: {
@@ -2463,16 +2473,8 @@ __TransmitterRingCompleteFragment(
 
     Fragment->Length = 0;
     Fragment->Offset = 0;
-
-    if (Fragment->Entry != NULL) {
-        (VOID) __GnttabRevokeForeignAccess(&Transmitter->GnttabInterface,
-                                           Ring->GnttabCache,
-                                           TRUE,
-                                           Fragment->Entry);
-        Fragment->Entry = NULL;
-    }
-
     Fragment->Extra = 0;
+    Fragment->Status = 0;
     __TransmitterPutFragment(Ring, Fragment);
 
     if (Packet == NULL)
@@ -2504,6 +2506,42 @@ __TransmitterRingCompleteFragment(
         Packet->Completion.Status = XENVIF_TRANSMITTER_PACKET_OK;
 
     __TransmitterRingCompletePacket(Ring, Packet);
+}
+
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static FORCEINLINE VOID
+__TransmitterRingCompleteFragment(
+    _Inout_ PXENVIF_TRANSMITTER_RING        Ring,
+    _Inout_ PXENVIF_TRANSMITTER_FRAGMENT    Fragment,
+    _In_ SHORT                              Status
+    )
+{
+    PXENVIF_TRANSMITTER                     Transmitter;
+    NTSTATUS                                status;
+
+    Transmitter = Ring->Transmitter;
+
+    if (Fragment->Entry != NULL) {
+        status = XENBUS_GNTTAB(TryRevokeForeignAccess,
+                               &Transmitter->GnttabInterface,
+                               Ring->GnttabCache,
+                               TRUE,
+                               Fragment->Entry);
+        if (!NT_SUCCESS(status)) {
+            Fragment->Status = Status;
+
+            ASSERT(IsZeroMemory(&Fragment->ListEntry, sizeof (LIST_ENTRY)));
+            InsertTailList(&Ring->DeferredFragments, &Fragment->ListEntry);
+
+            Ring->FragmentsDeferred++;
+            return;
+        }
+
+        Fragment->Entry = NULL;
+    }
+
+    __TransmitterRingReleaseFragment(Ring, Fragment, Status);
 }
 
 _Requires_lock_held_(Ring->Lock)
@@ -3445,6 +3483,7 @@ __TransmitterRingInitialize(
     InitializeListHead(&(*Ring)->RequestQueue);
     InitializeListHead(&(*Ring)->PacketComplete);
     InitializeListHead(&(*Ring)->DeferredPages);
+    InitializeListHead(&(*Ring)->DeferredFragments);
 
     KeInitializeDpc(&(*Ring)->PollDpc, TransmitterRingPollDpc, *Ring);
 
@@ -3655,6 +3694,7 @@ fail3:
 
     RtlZeroMemory(&(*Ring)->PollDpc, sizeof (KDPC));
 
+    RtlZeroMemory(&(*Ring)->DeferredFragments, sizeof (LIST_ENTRY));
     RtlZeroMemory(&(*Ring)->DeferredPages, sizeof (LIST_ENTRY));
     RtlZeroMemory(&(*Ring)->PacketComplete, sizeof (LIST_ENTRY));
     RtlZeroMemory(&(*Ring)->RequestQueue, sizeof (LIST_ENTRY));
@@ -3742,7 +3782,8 @@ __TransmitterRingIsDeferring(
     _In_ PXENVIF_TRANSMITTER_RING   Ring
     )
 {
-    return !IsListEmpty(&Ring->DeferredPages);
+    return !IsListEmpty(&Ring->DeferredPages) ||
+           !IsListEmpty(&Ring->DeferredFragments);
 }
 
 _Requires_lock_not_held_(Ring->Lock)
@@ -3810,6 +3851,7 @@ __TransmitterRingReclaim(
     )
 {
     PXENVIF_TRANSMITTER                 Transmitter;
+    PLIST_ENTRY                         ListEntry;
 
     Transmitter = Ring->Transmitter;
 
@@ -3819,6 +3861,40 @@ __TransmitterRingReclaim(
                                  Ring->GnttabCache,
                                  TRUE,
                                  &Ring->DeferredPages);
+
+    ListEntry = Ring->DeferredFragments.Flink;
+    while (ListEntry != &Ring->DeferredFragments) {
+        PLIST_ENTRY                     Next = ListEntry->Flink;
+        PXENVIF_TRANSMITTER_FRAGMENT    Fragment;
+        SHORT                           Status;
+        NTSTATUS                        status;
+
+        Fragment = CONTAINING_RECORD(ListEntry,
+                                     XENVIF_TRANSMITTER_FRAGMENT,
+                                     ListEntry);
+        ASSERT(Fragment->Entry != NULL);
+
+        status = XENBUS_GNTTAB(TryRevokeForeignAccess,
+                               &Transmitter->GnttabInterface,
+                               Ring->GnttabCache,
+                               TRUE,
+                               Fragment->Entry);
+        if (NT_SUCCESS(status)) {
+            RemoveEntryList(ListEntry);
+            RtlZeroMemory(ListEntry, sizeof (LIST_ENTRY));
+
+            Fragment->Entry = NULL;
+
+            Status = Fragment->Status;
+            Fragment->Status = 0;
+
+            __TransmitterRingReleaseFragment(Ring, Fragment, Status);
+
+            Ring->FragmentsReclaimed++;
+        }
+
+        ListEntry = Next;
+    }
 
     return __TransmitterRingIsDeferring(Ring);
 }
@@ -4229,10 +4305,13 @@ __TransmitterRingTeardown(
     Frontend = Transmitter->Frontend;
 
     BUG_ON(__TransmitterRingIsDeferring(Ring));
+    RtlZeroMemory(&Ring->DeferredFragments, sizeof (LIST_ENTRY));
     RtlZeroMemory(&Ring->DeferredPages, sizeof (LIST_ENTRY));
 
     ASSERT3P(Ring->GnttabCache, ==, NULL);
 
+    Ring->FragmentsDeferred = 0;
+    Ring->FragmentsReclaimed = 0;
     Ring->PagesDeferred = 0;
     Ring->PagesReclaimed = 0;
 
@@ -5467,9 +5546,62 @@ TransmitterAbortPackets(
         PXENVIF_TRANSMITTER_RING    Ring = Transmitter->Ring[Index];
 
         __TransmitterRingAbortPackets(Ring);
-    }    
+    }
 
     KeLowerIrql(Irql);
+}
+
+#define XENVIF_TRANSMITTER_PACKET_WAIT_PERIOD   TIME_MS(100)
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+TransmitterWaitForPackets(
+    _In_ PXENVIF_TRANSMITTER    Transmitter
+    )
+{
+    PXENVIF_FRONTEND            Frontend;
+    LARGE_INTEGER               Timeout;
+    ULONG                       Count;
+
+    ASSERT3U(KeGetCurrentIrql(), ==, PASSIVE_LEVEL);
+
+    Frontend = Transmitter->Frontend;
+
+    Timeout.QuadPart = TIME_RELATIVE(XENVIF_TRANSMITTER_PACKET_WAIT_PERIOD);
+
+    for (Count = 0; ; Count++) {
+        BOOLEAN Deferring;
+        ULONG   Index;
+        KIRQL   Irql;
+
+        Deferring = FALSE;
+
+        KeRaiseIrql(DISPATCH_LEVEL, &Irql);
+
+        for (Index = 0; Index < FrontendGetMaxQueues(Frontend); Index++) {
+            PXENVIF_TRANSMITTER_RING    Ring = Transmitter->Ring[Index];
+
+            __TransmitterRingAcquireLock(Ring);
+
+            (VOID) __TransmitterRingReclaim(Ring);
+
+            if (!IsListEmpty(&Ring->DeferredFragments))
+                Deferring = TRUE;
+
+            __TransmitterRingReleaseLock(Ring);
+        }
+
+        KeLowerIrql(Irql);
+
+        if (!Deferring)
+            break;
+
+        if (Count % 100 == 0)
+            Warning("%s: waiting for the backend to release grants\n",
+                    FrontendGetPath(Frontend));
+
+        (VOID) KeDelayExecutionThread(KernelMode, FALSE, &Timeout);
+    }
 }
 
 _IRQL_requires_(DISPATCH_LEVEL)

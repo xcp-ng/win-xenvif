@@ -117,6 +117,12 @@ TransmitterAbortPackets(
     _In_ PXENVIF_TRANSMITTER    Transmitter
     );
 
+_IRQL_requires_(PASSIVE_LEVEL)
+extern VOID
+TransmitterWaitForPackets(
+    _In_ PXENVIF_TRANSMITTER    Transmitter
+    );
+
 _IRQL_requires_(DISPATCH_LEVEL)
 extern VOID
 TransmitterQueueArp(
