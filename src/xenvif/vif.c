@@ -205,6 +205,7 @@ fail3:
 
     ReceiverWaitForPackets(FrontendGetReceiver(Context->Frontend));
     TransmitterAbortPackets(FrontendGetTransmitter(Context->Frontend));
+    TransmitterWaitForPackets(FrontendGetTransmitter(Context->Frontend));
 
     Trace("waiting for mac thread..\n");
 
@@ -479,6 +480,7 @@ VifDisable(
 
     ReceiverWaitForPackets(FrontendGetReceiver(Context->Frontend));
     TransmitterAbortPackets(FrontendGetTransmitter(Context->Frontend));
+    TransmitterWaitForPackets(FrontendGetTransmitter(Context->Frontend));
 
     Trace("waiting for mac thread..\n");
 
