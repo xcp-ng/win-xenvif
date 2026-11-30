@@ -3670,23 +3670,19 @@ fail1:
 }
 
 _IRQL_requires_(DISPATCH_LEVEL)
-static FORCEINLINE NTSTATUS
-__TransmitterRingConnect(
-    _Out_ PXENVIF_TRANSMITTER_RING  Ring
+static NTSTATUS
+__TransmitterRingCreateGnttabCache(
+    _Inout_ PXENVIF_TRANSMITTER_RING    Ring
     )
 {
-    PXENVIF_TRANSMITTER             Transmitter;
-    PXENVIF_FRONTEND                Frontend;
-    PFN_NUMBER                      Pfn;
-    CHAR                            Name[MAXNAMELEN];
-    ULONG                           Index;
-    PROCESSOR_NUMBER                ProcNumber;
-    NTSTATUS                        status;
-
-    ASSERT(!Ring->Connected);
+    PXENVIF_TRANSMITTER                 Transmitter;
+    CHAR                                Name[MAXNAMELEN];
+    ULONG                               Index;
+    NTSTATUS                            status;
 
     Transmitter = Ring->Transmitter;
-    Frontend = Transmitter->Frontend;
+
+    ASSERT3P(Ring->GnttabCache, ==, NULL);
 
     status = RtlStringCbPrintfA(Name,
                                 sizeof (Name),
@@ -3699,6 +3695,10 @@ __TransmitterRingConnect(
         if (Name[Index] == '/')
             Name[Index] = '_';
 
+    status = XENBUS_GNTTAB(Acquire, &Transmitter->GnttabInterface);
+    if (!NT_SUCCESS(status))
+        goto fail2;
+
     status = XENBUS_GNTTAB(CreateCache,
                            &Transmitter->GnttabInterface,
                            Name,
@@ -3709,13 +3709,72 @@ __TransmitterRingConnect(
                            Ring,
                            &Ring->GnttabCache);
     if (!NT_SUCCESS(status))
-        goto fail2;
+        goto fail3;
+
+    return STATUS_SUCCESS;
+
+fail3:
+    Error("fail3\n");
+
+    XENBUS_GNTTAB(Release, &Transmitter->GnttabInterface);
+
+fail2:
+    Error("fail2\n");
+
+fail1:
+    Error("fail1 (%08x)\n", status);
+
+    return status;
+}
+
+_Requires_lock_not_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static VOID
+__TransmitterRingDestroyGnttabCache(
+    _Inout_ PXENVIF_TRANSMITTER_RING    Ring
+    )
+{
+    PXENVIF_TRANSMITTER                 Transmitter;
+
+    Transmitter = Ring->Transmitter;
+
+    XENBUS_GNTTAB(DestroyCache,
+                  &Transmitter->GnttabInterface,
+                  Ring->GnttabCache);
+    Ring->GnttabCache = NULL;
+
+    XENBUS_GNTTAB(Release, &Transmitter->GnttabInterface);
+}
+
+_IRQL_requires_(DISPATCH_LEVEL)
+static FORCEINLINE NTSTATUS
+__TransmitterRingConnect(
+    _Out_ PXENVIF_TRANSMITTER_RING  Ring
+    )
+{
+    PXENVIF_TRANSMITTER             Transmitter;
+    PXENVIF_FRONTEND                Frontend;
+    PFN_NUMBER                      Pfn;
+    CHAR                            Name[MAXNAMELEN];
+    PROCESSOR_NUMBER                ProcNumber;
+    NTSTATUS                        status;
+
+    ASSERT(!Ring->Connected);
+
+    Transmitter = Ring->Transmitter;
+    Frontend = Transmitter->Frontend;
+
+    if (Ring->GnttabCache == NULL) {
+        status = __TransmitterRingCreateGnttabCache(Ring);
+        if (!NT_SUCCESS(status))
+            goto fail1;
+    }
 
     Ring->Mdl = __AllocatePage();
 
     status = STATUS_NO_MEMORY;
     if (Ring->Mdl == NULL)
-        goto fail3;
+        goto fail2;
 
     ASSERT(Ring->Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
     Ring->Shared = Ring->Mdl->MappedSystemVa;
@@ -3736,14 +3795,14 @@ __TransmitterRingConnect(
                            FALSE,
                            &Ring->Entry);
     if (!NT_SUCCESS(status))
-        goto fail4;
+        goto fail3;
 
     status = RtlStringCbPrintfA(Name,
                                 sizeof (Name),
                                 __MODULE__ "|TRANSMITTER[%u]",
                                 Ring->Index);
     if (!NT_SUCCESS(status))
-        goto fail5;
+        goto fail4;
 
     ASSERT3U(KeGetCurrentIrql(), ==, DISPATCH_LEVEL);
 
@@ -3758,7 +3817,7 @@ __TransmitterRingConnect(
 
         status = STATUS_UNSUCCESSFUL;
         if (Ring->Channel == NULL)
-            goto fail6;
+            goto fail5;
 
         status = KeGetProcessorNumberFromIndex(Ring->Index, &ProcNumber);
         ASSERT(NT_SUCCESS(status));
@@ -3785,14 +3844,14 @@ __TransmitterRingConnect(
                           Ring,
                           &Ring->DebugCallback);
     if (!NT_SUCCESS(status))
-        goto fail7;
+        goto fail6;
 
     Ring->Connected = TRUE;
 
     return STATUS_SUCCESS;
 
-fail7:
-    Error("fail7\n");
+fail6:
+    Error("fail6\n");
 
     XENBUS_EVTCHN(Close,
                   &Transmitter->EvtchnInterface,
@@ -3801,11 +3860,11 @@ fail7:
 
     Ring->Events = 0;
 
-fail6:
-    Error("fail6\n");
-
 fail5:
     Error("fail5\n");
+
+fail4:
+    Error("fail4\n");
 
     (VOID) __GnttabRevokeForeignAccess(&Transmitter->GnttabInterface,
                                        Ring->GnttabCache,
@@ -3813,8 +3872,8 @@ fail5:
                                        Ring->Entry);
     Ring->Entry = NULL;
 
-fail4:
-    Error("fail4\n");
+fail3:
+    Error("fail3\n");
 
     RtlZeroMemory(&Ring->Front, sizeof (netif_tx_front_ring_t));
     RtlZeroMemory(Ring->Shared, PAGE_SIZE);
@@ -3822,14 +3881,6 @@ fail4:
     Ring->Shared = NULL;
     __FreePage(Ring->Mdl);
     Ring->Mdl = NULL;
-
-fail3:
-    Error("fail3\n");
-
-    XENBUS_GNTTAB(DestroyCache,
-                  &Transmitter->GnttabInterface,
-                  Ring->GnttabCache);
-    Ring->GnttabCache = NULL;
 
 fail2:
     Error("fail2\n");
@@ -4101,10 +4152,6 @@ __TransmitterRingDisconnect(
     __FreePage(Ring->Mdl);
     Ring->Mdl = NULL;
 
-    XENBUS_GNTTAB(DestroyCache,
-                  &Transmitter->GnttabInterface,
-                  Ring->GnttabCache);
-    Ring->GnttabCache = NULL;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -4118,6 +4165,8 @@ __TransmitterRingTeardown(
 
     Transmitter = Ring->Transmitter;
     Frontend = Transmitter->Frontend;
+
+    ASSERT3P(Ring->GnttabCache, ==, NULL);
 
     Ring->PollDpcs = 0;
 
@@ -4983,6 +5032,27 @@ TransmitterDisconnect(
     XENBUS_DEBUG(Release, &Transmitter->DebugInterface);
 
     Trace("<====\n");
+}
+
+_IRQL_requires_(DISPATCH_LEVEL)
+VOID
+TransmitterD0ToD3(
+    _In_ PXENVIF_TRANSMITTER    Transmitter
+    )
+{
+    PXENVIF_FRONTEND            Frontend;
+    ULONG                       Index;
+
+    Frontend = Transmitter->Frontend;
+
+    for (Index = 0; Index < FrontendGetMaxQueues(Frontend); Index++) {
+        PXENVIF_TRANSMITTER_RING    Ring = Transmitter->Ring[Index];
+
+        ASSERT(!Ring->Connected);
+
+        if (Ring->GnttabCache != NULL)
+            __TransmitterRingDestroyGnttabCache(Ring);
+    }
 }
 
 BOOLEAN
