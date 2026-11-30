@@ -3059,6 +3059,9 @@ __FrontendReclaim(
     if (ControllerReclaim(__FrontendGetController(Frontend)))
         Deferring = TRUE;
 
+    if (ReceiverReclaim(__FrontendGetReceiver(Frontend)))
+        Deferring = TRUE;
+
     return Deferring;
 }
 
