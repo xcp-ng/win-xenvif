@@ -77,6 +77,12 @@ ControllerDisconnect(
     _Out_ PXENVIF_CONTROLLER    Controller
     );
 
+_IRQL_requires_(DISPATCH_LEVEL)
+extern VOID
+ControllerD0ToD3(
+    _In_ PXENVIF_CONTROLLER Controller
+    );
+
 _IRQL_requires_(PASSIVE_LEVEL)
 extern VOID
 ControllerTeardown(

@@ -379,6 +379,76 @@ ControllerDebugCallback(
     UNREFERENCED_PARAMETER(Crashing);
 }
 
+_IRQL_requires_(DISPATCH_LEVEL)
+static NTSTATUS
+__ControllerCreateGnttabCache(
+    _Inout_ PXENVIF_CONTROLLER  Controller
+    )
+{
+    CHAR                        Name[MAXNAMELEN];
+    ULONG                       Index;
+    NTSTATUS                    status;
+
+    ASSERT3P(Controller->GnttabCache, ==, NULL);
+
+    status = RtlStringCbPrintfA(Name,
+                                sizeof (Name),
+                                "%s_controller",
+                                FrontendGetPath(Controller->Frontend));
+    if (!NT_SUCCESS(status))
+        goto fail1;
+
+    for (Index = 0; Name[Index] != '\0'; Index++)
+        if (Name[Index] == '/')
+            Name[Index] = '_';
+
+    status = XENBUS_GNTTAB(Acquire, &Controller->GnttabInterface);
+    if (!NT_SUCCESS(status))
+        goto fail2;
+
+    status = XENBUS_GNTTAB(CreateCache,
+                           &Controller->GnttabInterface,
+                           Name,
+                           0,
+                           0,
+                           ControllerAcquireLock,
+                           ControllerReleaseLock,
+                           Controller,
+                           &Controller->GnttabCache);
+    if (!NT_SUCCESS(status))
+        goto fail3;
+
+    return STATUS_SUCCESS;
+
+fail3:
+    Error("fail3\n");
+
+    XENBUS_GNTTAB(Release, &Controller->GnttabInterface);
+
+fail2:
+    Error("fail2\n");
+
+fail1:
+    Error("fail1 (%08x)\n", status);
+
+    return status;
+}
+
+_Requires_lock_not_held_(Controller->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static VOID
+__ControllerDestroyGnttabCache(
+    _Inout_ PXENVIF_CONTROLLER  Controller
+    )
+{
+    XENBUS_GNTTAB(DestroyCache,
+                  &Controller->GnttabInterface,
+                  Controller->GnttabCache);
+    Controller->GnttabCache = NULL;
+
+    XENBUS_GNTTAB(Release, &Controller->GnttabInterface);
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 ControllerInitialize(
@@ -435,8 +505,6 @@ ControllerConnect(
     PCHAR                       Buffer;
     BOOLEAN                     Feature;
     PFN_NUMBER                  Pfn;
-    CHAR                        Name[MAXNAMELEN];
-    ULONG                       Index;
     NTSTATUS                    status;
 
     Trace("====>\n");
@@ -478,34 +546,17 @@ ControllerConnect(
     if (!Feature)
         goto done;
 
-    status = RtlStringCbPrintfA(Name,
-                                sizeof (Name),
-                                "%s_controller",
-                                FrontendGetPath(Frontend));
-    if (!NT_SUCCESS(status))
-        goto fail5;
-
-    for (Index = 0; Name[Index] != '\0'; Index++)
-        if (Name[Index] == '/')
-            Name[Index] = '_';
-
-    status = XENBUS_GNTTAB(CreateCache,
-                           &Controller->GnttabInterface,
-                           Name,
-                           0,
-                           0,
-                           ControllerAcquireLock,
-                           ControllerReleaseLock,
-                           Controller,
-                           &Controller->GnttabCache);
-    if (!NT_SUCCESS(status))
-        goto fail6;
+    if (Controller->GnttabCache == NULL) {
+        status = __ControllerCreateGnttabCache(Controller);
+        if (!NT_SUCCESS(status))
+            goto fail5;
+    }
 
     Controller->Mdl = __AllocatePage();
 
     status = STATUS_NO_MEMORY;
     if (Controller->Mdl == NULL)
-        goto fail7;
+        goto fail6;
 
     ASSERT(Controller->Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
     Controller->Shared = Controller->Mdl->MappedSystemVa;
@@ -526,7 +577,7 @@ ControllerConnect(
                            FALSE,
                            &Controller->Entry);
     if (!NT_SUCCESS(status))
-        goto fail8;
+        goto fail7;
 
     Controller->Channel = XENBUS_EVTCHN(Open,
                                         &Controller->EvtchnInterface,
@@ -538,7 +589,7 @@ ControllerConnect(
 
     status = STATUS_UNSUCCESSFUL;
     if (Controller->Channel == NULL)
-        goto fail9;
+        goto fail8;
 
     (VOID) XENBUS_EVTCHN(Unmask,
                          &Controller->EvtchnInterface,
@@ -553,7 +604,7 @@ ControllerConnect(
                           Controller,
                           &Controller->DebugCallback);
     if (!NT_SUCCESS(status))
-        goto fail10;
+        goto fail9;
 
     __ControllerAcquireLock(Controller);
 
@@ -565,8 +616,8 @@ done:
     Trace("<====\n");
     return STATUS_SUCCESS;
 
-fail10:
-    Error("fail10\n");
+fail9:
+    Error("fail9\n");
 
     XENBUS_EVTCHN(Close,
                   &Controller->EvtchnInterface,
@@ -575,8 +626,8 @@ fail10:
 
     Controller->Events = 0;
 
-fail9:
-    Error("fail9\n");
+fail8:
+    Error("fail8\n");
 
     (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
                                        Controller->GnttabCache,
@@ -584,8 +635,8 @@ fail9:
                                        Controller->Entry);
     Controller->Entry = NULL;
 
-fail8:
-    Error("fail8\n");
+fail7:
+    Error("fail7\n");
 
     RtlZeroMemory(&Controller->Front,
                   sizeof (struct xen_netif_ctrl_front_ring));
@@ -594,14 +645,6 @@ fail8:
     Controller->Shared = NULL;
     __FreePage(Controller->Mdl);
     Controller->Mdl = NULL;
-
-fail7:
-    Error("fail7\n");
-
-    XENBUS_GNTTAB(DestroyCache,
-                  &Controller->GnttabInterface,
-                  Controller->GnttabCache);
-    Controller->GnttabCache = NULL;
 
 fail6:
     Error("fail6\n");
@@ -759,11 +802,6 @@ ControllerDisconnect(
     __FreePage(Controller->Mdl);
     Controller->Mdl = NULL;
 
-    XENBUS_GNTTAB(DestroyCache,
-                  &Controller->GnttabInterface,
-                  Controller->GnttabCache);
-    Controller->GnttabCache = NULL;
-
 done:
     XENBUS_GNTTAB(Release, &Controller->GnttabInterface);
 
@@ -776,6 +814,18 @@ done:
     Trace("<====\n");
 }
 
+_IRQL_requires_(DISPATCH_LEVEL)
+VOID
+ControllerD0ToD3(
+    _In_ PXENVIF_CONTROLLER Controller
+    )
+{
+    ASSERT(!Controller->Connected);
+
+    if (Controller->GnttabCache != NULL)
+        __ControllerDestroyGnttabCache(Controller);
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 ControllerTeardown(
@@ -783,6 +833,8 @@ ControllerTeardown(
     )
 {
     ASSERT3U(KeGetCurrentIrql(), ==, PASSIVE_LEVEL);
+
+    ASSERT3P(Controller->GnttabCache, ==, NULL);
 
     Controller->Frontend = NULL;
 
