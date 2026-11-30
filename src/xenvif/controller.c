@@ -66,10 +66,12 @@ struct _XENVIF_CONTROLLER {
     PXENVIF_FRONTEND                    Frontend;
     KSPIN_LOCK                          Lock;
     PXENBUS_GNTTAB_CACHE                GnttabCache;
-    PMDL                                Mdl;
+    PXENVIF_GNTTAB_PAGE                 Page;
     xen_netif_ctrl_front_ring_t         Front;
     xen_netif_ctrl_sring_t              *Shared;
-    PXENBUS_GNTTAB_ENTRY                Entry;
+    LIST_ENTRY                          Deferred;
+    ULONG                               PagesDeferred;
+    ULONG                               PagesReclaimed;
     PXENBUS_EVTCHN_CHANNEL              Channel;
     ULONG                               Events;
     BOOLEAN                             Connected;
@@ -371,12 +373,19 @@ ControllerEvtchnCallback(
 
 static VOID
 ControllerDebugCallback(
-    _In_ PVOID      Argument,
-    _In_ BOOLEAN    Crashing
+    _In_ PVOID          Argument,
+    _In_ BOOLEAN        Crashing
     )
 {
-    UNREFERENCED_PARAMETER(Argument);
+    PXENVIF_CONTROLLER  Controller = Argument;
+
     UNREFERENCED_PARAMETER(Crashing);
+
+    XENBUS_DEBUG(Printf,
+                 &Controller->DebugInterface,
+                 "PagesDeferred = %lu PagesReclaimed = %lu\n",
+                 Controller->PagesDeferred,
+                 Controller->PagesReclaimed);
 }
 
 _IRQL_requires_(DISPATCH_LEVEL)
@@ -441,12 +450,55 @@ __ControllerDestroyGnttabCache(
     _Inout_ PXENVIF_CONTROLLER  Controller
     )
 {
+    ASSERT(IsListEmpty(&Controller->Deferred));
+
     XENBUS_GNTTAB(DestroyCache,
                   &Controller->GnttabInterface,
                   Controller->GnttabCache);
     Controller->GnttabCache = NULL;
 
     XENBUS_GNTTAB(Release, &Controller->GnttabInterface);
+}
+
+_Requires_lock_held_(Controller->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static VOID
+__ControllerReleasePage(
+    _Inout_ PXENVIF_CONTROLLER                  Controller,
+    _In_ _Post_ptr_invalid_ PXENVIF_GNTTAB_PAGE Page
+    )
+{
+    if (__GnttabReleasePage(&Controller->GnttabInterface,
+                            Controller->GnttabCache,
+                            TRUE,
+                            Page,
+                            &Controller->Deferred)) {
+        Warning("%s: deferring page\n",
+                FrontendGetPath(Controller->Frontend));
+
+        Controller->PagesDeferred++;
+    }
+}
+
+_Requires_lock_held_(Controller->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static VOID
+__ControllerReleaseRing(
+    _Inout_ PXENVIF_CONTROLLER  Controller
+    )
+{
+    PXENVIF_GNTTAB_PAGE         Page;
+
+    RtlZeroMemory(&Controller->Front,
+                  sizeof (struct xen_netif_ctrl_front_ring));
+    RtlZeroMemory(Controller->Shared, PAGE_SIZE);
+
+    Controller->Shared = NULL;
+
+    Page = Controller->Page;
+    Controller->Page = NULL;
+
+    __ControllerReleasePage(Controller, Page);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -479,6 +531,7 @@ ControllerInitialize(
                           &(*Controller)->EvtchnInterface);
 
     KeInitializeSpinLock(&(*Controller)->Lock);
+    InitializeListHead(&(*Controller)->Deferred);
 
     KeQuerySystemTime(&Now);
     Seed = Now.LowPart;
@@ -504,6 +557,7 @@ ControllerConnect(
     PXENVIF_FRONTEND            Frontend;
     PCHAR                       Buffer;
     BOOLEAN                     Feature;
+    PMDL                        Mdl;
     PFN_NUMBER                  Pfn;
     NTSTATUS                    status;
 
@@ -552,30 +606,32 @@ ControllerConnect(
             goto fail5;
     }
 
-    Controller->Mdl = __AllocatePage();
+    Controller->Page = __GnttabAllocatePage();
 
     status = STATUS_NO_MEMORY;
-    if (Controller->Mdl == NULL)
+    if (Controller->Page == NULL)
         goto fail6;
 
-    ASSERT(Controller->Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
-    Controller->Shared = Controller->Mdl->MappedSystemVa;
+    Mdl = Controller->Page->Mdl;
+
+    ASSERT(Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
+    Controller->Shared = Mdl->MappedSystemVa;
     ASSERT(Controller->Shared != NULL);
 
     SHARED_RING_INIT(Controller->Shared);
     FRONT_RING_INIT(&Controller->Front, Controller->Shared, PAGE_SIZE);
     ASSERT3P(Controller->Front.sring, ==, Controller->Shared);
 
-    Pfn = MmGetMdlPfnArray(Controller->Mdl)[0];
+    Pfn = MmGetMdlPfnArray(Mdl)[0];
 
     status = XENBUS_GNTTAB(PermitForeignAccess,
                            &Controller->GnttabInterface,
                            Controller->GnttabCache,
-                           TRUE,
+                           FALSE,
                            FrontendGetBackendDomain(Frontend),
                            Pfn,
                            FALSE,
-                           &Controller->Entry);
+                           &Controller->Page->Entry);
     if (!NT_SUCCESS(status))
         goto fail7;
 
@@ -629,22 +685,12 @@ fail9:
 fail8:
     Error("fail8\n");
 
-    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
-                                       Controller->GnttabCache,
-                                       TRUE,
-                                       Controller->Entry);
-    Controller->Entry = NULL;
-
 fail7:
     Error("fail7\n");
 
-    RtlZeroMemory(&Controller->Front,
-                  sizeof (struct xen_netif_ctrl_front_ring));
-    RtlZeroMemory(Controller->Shared, PAGE_SIZE);
-
-    Controller->Shared = NULL;
-    __FreePage(Controller->Mdl);
-    Controller->Mdl = NULL;
+    __ControllerAcquireLock(Controller);
+    __ControllerReleaseRing(Controller);
+    __ControllerReleaseLock(Controller);
 
 fail6:
     Error("fail6\n");
@@ -699,7 +745,7 @@ ControllerStoreWrite(
                           "%u",
                           XENBUS_GNTTAB(GetReference,
                                         &Controller->GnttabInterface,
-                                        Controller->Entry));
+                                        Controller->Page->Entry));
     if (!NT_SUCCESS(status))
         goto fail1;
 
@@ -788,19 +834,9 @@ ControllerDisconnect(
 
     Controller->Events = 0;
 
-    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
-                                       Controller->GnttabCache,
-                                       TRUE,
-                                       Controller->Entry);
-    Controller->Entry = NULL;
-
-    RtlZeroMemory(&Controller->Front,
-                  sizeof (struct xen_netif_ctrl_front_ring));
-    RtlZeroMemory(Controller->Shared, PAGE_SIZE);
-
-    Controller->Shared = NULL;
-    __FreePage(Controller->Mdl);
-    Controller->Mdl = NULL;
+    __ControllerAcquireLock(Controller);
+    __ControllerReleaseRing(Controller);
+    __ControllerReleaseLock(Controller);
 
 done:
     XENBUS_GNTTAB(Release, &Controller->GnttabInterface);
@@ -815,12 +851,41 @@ done:
 }
 
 _IRQL_requires_(DISPATCH_LEVEL)
+BOOLEAN
+ControllerReclaim(
+    _In_ PXENVIF_CONTROLLER Controller
+    )
+{
+    BOOLEAN                 Deferring;
+
+    if (IsListEmpty(&Controller->Deferred))
+        return FALSE;
+
+    __ControllerAcquireLock(Controller);
+
+    if (!IsListEmpty(&Controller->Deferred))
+        Controller->PagesReclaimed +=
+            __GnttabReclaimPages(&Controller->GnttabInterface,
+                                 Controller->GnttabCache,
+                                 TRUE,
+                                 &Controller->Deferred);
+
+    Deferring = !IsListEmpty(&Controller->Deferred);
+
+    __ControllerReleaseLock(Controller);
+
+    return Deferring;
+}
+
+_IRQL_requires_(DISPATCH_LEVEL)
 VOID
 ControllerD0ToD3(
     _In_ PXENVIF_CONTROLLER Controller
     )
 {
     ASSERT(!Controller->Connected);
+
+    BUG_ON(ControllerReclaim(Controller));
 
     if (Controller->GnttabCache != NULL)
         __ControllerDestroyGnttabCache(Controller);
@@ -834,7 +899,13 @@ ControllerTeardown(
 {
     ASSERT3U(KeGetCurrentIrql(), ==, PASSIVE_LEVEL);
 
+    BUG_ON(!IsListEmpty(&Controller->Deferred));
+    RtlZeroMemory(&Controller->Deferred, sizeof (LIST_ENTRY));
+
     ASSERT3P(Controller->GnttabCache, ==, NULL);
+
+    Controller->PagesDeferred = 0;
+    Controller->PagesReclaimed = 0;
 
     Controller->Frontend = NULL;
 

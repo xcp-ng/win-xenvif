@@ -77,6 +77,13 @@ ControllerDisconnect(
     _Out_ PXENVIF_CONTROLLER    Controller
     );
 
+// Returns TRUE if grants are still deferred.
+_IRQL_requires_(DISPATCH_LEVEL)
+extern BOOLEAN
+ControllerReclaim(
+    _In_ PXENVIF_CONTROLLER Controller
+    );
+
 _IRQL_requires_(DISPATCH_LEVEL)
 extern VOID
 ControllerD0ToD3(

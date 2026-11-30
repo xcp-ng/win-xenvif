@@ -3052,10 +3052,14 @@ __FrontendReclaim(
     _In_ PXENVIF_FRONTEND   Frontend
     )
 {
-    UNREFERENCED_PARAMETER(Frontend);
+    BOOLEAN                 Deferring;
 
-    // Nothing is deferred yet
-    return FALSE;
+    Deferring = FALSE;
+
+    if (ControllerReclaim(__FrontendGetController(Frontend)))
+        Deferring = TRUE;
+
+    return Deferring;
 }
 
 #define XENVIF_FRONTEND_RECLAIM_PERIOD  TIME_MS(1000)
