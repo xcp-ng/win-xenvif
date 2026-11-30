@@ -96,6 +96,12 @@ FrontendSuspend(
     _Out_ PXENVIF_FRONTEND  Frontend
     );
 
+_IRQL_requires_(PASSIVE_LEVEL)
+extern VOID
+FrontendD0ToD3(
+    _In_ PXENVIF_FRONTEND   Frontend
+    );
+
 extern PXENVIF_PDO
 FrontendGetPdo(
     _In_ PXENVIF_FRONTEND   Frontend

@@ -3045,6 +3045,17 @@ FrontendSuspend(
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
+VOID
+FrontendD0ToD3(
+    _In_ PXENVIF_FRONTEND   Frontend
+    )
+{
+    UNREFERENCED_PARAMETER(Frontend);
+
+    ASSERT3U(KeGetCurrentIrql(), ==, PASSIVE_LEVEL);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 FrontendInitialize(
     _In_ PXENVIF_PDO            Pdo,
