@@ -81,6 +81,13 @@ TransmitterDisconnect(
     _Out_ PXENVIF_TRANSMITTER   Transmitter
     );
 
+// Returns TRUE if grants are still deferred.
+_IRQL_requires_(DISPATCH_LEVEL)
+extern BOOLEAN
+TransmitterReclaim(
+    _In_ PXENVIF_TRANSMITTER    Transmitter
+    );
+
 _IRQL_requires_(DISPATCH_LEVEL)
 extern VOID
 TransmitterD0ToD3(
