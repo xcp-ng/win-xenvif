@@ -2374,6 +2374,8 @@ fail1:
 
 #undef  RING_SLOTS_AVAILABLE
 
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __TransmitterRingCompletePacket(
     _Out_ PXENVIF_TRANSMITTER_RING      Ring,
@@ -2384,6 +2386,8 @@ __TransmitterRingCompletePacket(
     Ring->PacketsCompleted++;
 }
 
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __TransmitterRingCompleteFragment(
     _Inout_ PXENVIF_TRANSMITTER_RING        Ring,
@@ -2494,6 +2498,8 @@ __TransmitterRingCompleteFragment(
     __TransmitterRingCompletePacket(Ring, Packet);
 }
 
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __TransmitterRingFakeResponses(
     _Out_ PXENVIF_TRANSMITTER_RING  Ring
@@ -2532,6 +2538,8 @@ __TransmitterRingFakeResponses(
     }
 }
 
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
 static DECLSPEC_NOINLINE ULONG
 TransmitterRingPoll(
     _Out_ PXENVIF_TRANSMITTER_RING  Ring
@@ -2703,6 +2711,7 @@ __TransmitterRingPushRequests(
 
 #define XENVIF_TRANSMITTER_LOCK_BIT ((ULONG_PTR)1)
 
+_Requires_lock_held_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static DECLSPEC_NOINLINE VOID
 TransmitterRingSwizzle(
@@ -2755,6 +2764,7 @@ TransmitterRingSwizzle(
     }
 }
 
+_Requires_lock_held_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static DECLSPEC_NOINLINE VOID
 TransmitterRingSchedule(
@@ -3082,6 +3092,7 @@ __TransmitterReturnPackets(
     }
 }
 
+_When_(return != FALSE, _Acquires_nonreentrant_lock_(Ring->Lock))
 _IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE BOOLEAN
 __TransmitterRingTryAcquireLock(
@@ -3108,9 +3119,13 @@ __TransmitterRingTryAcquireLock(
     }
 #endif
 
+    if (Acquired)
+        _Analysis_assume_lock_acquired_(Ring->Lock);
+
     return Acquired;
 }
 
+_Acquires_nonreentrant_lock_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __TransmitterRingAcquireLock(
@@ -3127,6 +3142,7 @@ __TransmitterRingAcquireLock(
     }
 }
 
+_Acquires_nonreentrant_lock_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static VOID
 TransmitterRingAcquireLock(
@@ -3136,6 +3152,8 @@ TransmitterRingAcquireLock(
     __TransmitterRingAcquireLock(Ring);
 }
 
+_Requires_lock_held_(Ring->Lock)
+_When_(return != FALSE, _Releases_lock_(Ring->Lock))
 _IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE BOOLEAN
 __TransmitterRingTryReleaseLock(
@@ -3169,9 +3187,14 @@ __TransmitterRingTryReleaseLock(
     }
 #endif
 
+    if (Released)
+        _Analysis_assume_lock_released_(Ring->Lock);
+
     return Released;
 }
 
+_Requires_lock_held_(Ring->Lock)
+_Releases_lock_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __TransmitterRingReleaseLock(
@@ -3211,6 +3234,8 @@ __TransmitterRingReleaseLock(
     }
 }
 
+_Requires_lock_held_(Ring->Lock)
+_Releases_lock_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static DECLSPEC_NOINLINE VOID
 TransmitterRingReleaseLock(

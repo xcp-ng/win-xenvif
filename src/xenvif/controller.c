@@ -102,6 +102,7 @@ __ControllerFree(
     __FreePoolWithTag(Buffer, XENVIF_CONTROLLER_TAG);
 }
 
+_Acquires_nonreentrant_lock_(Controller->Lock)
 static FORCEINLINE VOID
 _IRQL_requires_(DISPATCH_LEVEL)
 __ControllerAcquireLock(
@@ -113,6 +114,8 @@ __ControllerAcquireLock(
     KeAcquireSpinLockAtDpcLevel(&Controller->Lock);
 }
 
+_Requires_lock_held_(Controller->Lock)
+_Releases_lock_(Controller->Lock)
 static FORCEINLINE VOID
 _IRQL_requires_(DISPATCH_LEVEL)
 __ControllerReleaseLock(
@@ -122,7 +125,7 @@ __ControllerReleaseLock(
     KeReleaseSpinLockFromDpcLevel(&Controller->Lock);
 }
 
-_Acquires_nonreentrant_lock_(Controller)
+_Acquires_nonreentrant_lock_(Controller->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static VOID
 ControllerAcquireLock(
@@ -132,7 +135,8 @@ ControllerAcquireLock(
     __ControllerAcquireLock(Controller);
 }
 
-_Requires_lock_held_(Controller)
+_Requires_lock_held_(Controller->Lock)
+_Releases_lock_(Controller->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static VOID
 ControllerReleaseLock(
