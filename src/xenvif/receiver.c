@@ -2715,20 +2715,20 @@ __ReceiverRingSetAffinity(
     __ReceiverRingReleaseLock(Ring);
 }
 
-static FORCEINLINE NTSTATUS
-__ReceiverRingConnect(
-    _Out_ PXENVIF_RECEIVER_RING Ring
+_IRQL_requires_(DISPATCH_LEVEL)
+static NTSTATUS
+__ReceiverRingCreateGnttabCache(
+    _Inout_ PXENVIF_RECEIVER_RING   Ring
     )
 {
-    PXENVIF_RECEIVER            Receiver;
-    PXENVIF_FRONTEND            Frontend;
-    PFN_NUMBER                  Pfn;
-    CHAR                        Name[MAXNAMELEN];
-    ULONG                       Index;
-    NTSTATUS                    status;
+    PXENVIF_RECEIVER                Receiver;
+    CHAR                            Name[MAXNAMELEN];
+    ULONG                           Index;
+    NTSTATUS                        status;
 
     Receiver = Ring->Receiver;
-    Frontend = Receiver->Frontend;
+
+    ASSERT3P(Ring->GnttabCache, ==, NULL);
 
     status = RtlStringCbPrintfA(Name,
                                 sizeof (Name),
@@ -2741,6 +2741,10 @@ __ReceiverRingConnect(
         if (Name[Index] == '/')
             Name[Index] = '_';
 
+    status = XENBUS_GNTTAB(Acquire, &Receiver->GnttabInterface);
+    if (!NT_SUCCESS(status))
+        goto fail2;
+
     status = XENBUS_GNTTAB(CreateCache,
                            &Receiver->GnttabInterface,
                            Name,
@@ -2751,13 +2755,68 @@ __ReceiverRingConnect(
                            Ring,
                            &Ring->GnttabCache);
     if (!NT_SUCCESS(status))
-        goto fail2;
+        goto fail3;
+
+    return STATUS_SUCCESS;
+
+fail3:
+    Error("fail3\n");
+
+    XENBUS_GNTTAB(Release, &Receiver->GnttabInterface);
+
+fail2:
+    Error("fail2\n");
+
+fail1:
+    Error("fail1 (%08x)\n", status);
+
+    return status;
+}
+
+_Requires_lock_not_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
+static VOID
+__ReceiverRingDestroyGnttabCache(
+    _Inout_ PXENVIF_RECEIVER_RING   Ring
+    )
+{
+    PXENVIF_RECEIVER                Receiver;
+
+    Receiver = Ring->Receiver;
+
+    XENBUS_GNTTAB(DestroyCache,
+                  &Receiver->GnttabInterface,
+                  Ring->GnttabCache);
+    Ring->GnttabCache = NULL;
+
+    XENBUS_GNTTAB(Release, &Receiver->GnttabInterface);
+}
+
+static FORCEINLINE NTSTATUS
+__ReceiverRingConnect(
+    _Out_ PXENVIF_RECEIVER_RING Ring
+    )
+{
+    PXENVIF_RECEIVER            Receiver;
+    PXENVIF_FRONTEND            Frontend;
+    PFN_NUMBER                  Pfn;
+    CHAR                        Name[MAXNAMELEN];
+    NTSTATUS                    status;
+
+    Receiver = Ring->Receiver;
+    Frontend = Receiver->Frontend;
+
+    if (Ring->GnttabCache == NULL) {
+        status = __ReceiverRingCreateGnttabCache(Ring);
+        if (!NT_SUCCESS(status))
+            goto fail1;
+    }
 
     Ring->Mdl = __AllocatePage();
 
     status = STATUS_NO_MEMORY;
     if (Ring->Mdl == NULL)
-        goto fail3;
+        goto fail2;
 
     ASSERT(Ring->Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
     Ring->Shared = Ring->Mdl->MappedSystemVa;
@@ -2778,14 +2837,14 @@ __ReceiverRingConnect(
                            FALSE,
                            &Ring->Entry);
     if (!NT_SUCCESS(status))
-        goto fail4;
+        goto fail3;
 
     status = RtlStringCbPrintfA(Name,
                                 sizeof (Name),
                                 __MODULE__ "|RECEIVER[%u]",
                                 Ring->Index);
     if (!NT_SUCCESS(status))
-        goto fail5;
+        goto fail4;
 
     ASSERT(!Ring->Connected);
 
@@ -2799,7 +2858,7 @@ __ReceiverRingConnect(
 
     status = STATUS_UNSUCCESSFUL;
     if (Ring->Channel == NULL)
-        goto fail6;
+        goto fail5;
 
     status = XENBUS_EVTCHN(Bind,
                            &Receiver->EvtchnInterface,
@@ -2828,12 +2887,12 @@ __ReceiverRingConnect(
                           Ring,
                           &Ring->DebugCallback);
     if (!NT_SUCCESS(status))
-        goto fail7;
+        goto fail6;
 
     return STATUS_SUCCESS;
 
-fail7:
-    Error("fail7\n");
+fail6:
+    Error("fail6\n");
 
     Ring->Connected = FALSE;
 
@@ -2844,11 +2903,11 @@ fail7:
 
     Ring->Events = 0;
 
-fail6:
-    Error("fail6\n");
-
 fail5:
     Error("fail5\n");
+
+fail4:
+    Error("fail4\n");
 
     (VOID) __GnttabRevokeForeignAccess(&Receiver->GnttabInterface,
                                        Ring->GnttabCache,
@@ -2856,8 +2915,8 @@ fail5:
                                        Ring->Entry);
     Ring->Entry = NULL;
 
-fail4:
-    Error("fail4\n");
+fail3:
+    Error("fail3\n");
 
     RtlZeroMemory(&Ring->Front, sizeof (netif_rx_front_ring_t));
     RtlZeroMemory(Ring->Shared, PAGE_SIZE);
@@ -2865,14 +2924,6 @@ fail4:
     Ring->Shared = NULL;
     __FreePage(Ring->Mdl);
     Ring->Mdl = NULL;
-
-fail3:
-    Error("fail3\n");
-
-    XENBUS_GNTTAB(DestroyCache,
-                  &Receiver->GnttabInterface,
-                  Ring->GnttabCache);
-    Ring->GnttabCache = NULL;
 
 fail2:
     Error("fail2\n");
@@ -3077,10 +3128,6 @@ __ReceiverRingDisconnect(
     __FreePage(Ring->Mdl);
     Ring->Mdl = NULL;
 
-    XENBUS_GNTTAB(DestroyCache,
-                  &Receiver->GnttabInterface,
-                  Ring->GnttabCache);
-    Ring->GnttabCache = NULL;
 }
 
 static FORCEINLINE VOID
@@ -3093,6 +3140,8 @@ __ReceiverRingTeardown(
 
     Receiver = Ring->Receiver;
     Frontend = Receiver->Frontend;
+
+    ASSERT3P(Ring->GnttabCache, ==, NULL);
 
     RtlZeroMemory(&Ring->Hash, sizeof (XENVIF_RECEIVER_HASH));
     RtlZeroMemory(&Ring->PollDpc, sizeof (KDPC));
@@ -3737,6 +3786,27 @@ ReceiverDisconnect(
     XENBUS_DEBUG(Release, &Receiver->DebugInterface);
 
     Trace("<====\n");
+}
+
+_IRQL_requires_(DISPATCH_LEVEL)
+VOID
+ReceiverD0ToD3(
+    _In_ PXENVIF_RECEIVER   Receiver
+    )
+{
+    PXENVIF_FRONTEND        Frontend;
+    ULONG                   Index;
+
+    Frontend = Receiver->Frontend;
+
+    for (Index = 0; Index < FrontendGetMaxQueues(Frontend); Index++) {
+        PXENVIF_RECEIVER_RING   Ring = Receiver->Ring[Index];
+
+        ASSERT(!Ring->Connected);
+
+        if (Ring->GnttabCache != NULL)
+            __ReceiverRingDestroyGnttabCache(Ring);
+    }
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)

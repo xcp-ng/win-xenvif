@@ -3060,6 +3060,7 @@ FrontendD0ToD3(
            Frontend->State == FRONTEND_UNKNOWN);
 
     ControllerD0ToD3(__FrontendGetController(Frontend));
+    ReceiverD0ToD3(__FrontendGetReceiver(Frontend));
 
     KeReleaseSpinLock(&Frontend->Lock, Irql);
 }

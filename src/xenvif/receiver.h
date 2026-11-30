@@ -79,6 +79,12 @@ ReceiverDisconnect(
     _Out_ PXENVIF_RECEIVER  Receiver
     );
 
+_IRQL_requires_(DISPATCH_LEVEL)
+extern VOID
+ReceiverD0ToD3(
+    _In_ PXENVIF_RECEIVER   Receiver
+    );
+
 _IRQL_requires_(PASSIVE_LEVEL)
 extern VOID
 ReceiverTeardown(
