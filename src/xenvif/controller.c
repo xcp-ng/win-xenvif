@@ -1062,21 +1062,23 @@ ControllerSetHashKey(
     )
 {
     PXENVIF_FRONTEND                Frontend;
+    PXENVIF_GNTTAB_PAGE             Page;
     PMDL                            Mdl;
     PUCHAR                          Buffer;
     PFN_NUMBER                      Pfn;
-    PXENBUS_GNTTAB_ENTRY            Entry;
     NTSTATUS                        status;
 
     Frontend = Controller->Frontend;
 
     __ControllerAcquireLock(Controller);
 
-    Mdl = __AllocatePage();
+    Page = __GnttabAllocatePage();
 
     status = STATUS_NO_MEMORY;
-    if (Mdl == NULL)
+    if (Page == NULL)
         goto fail1;
+
+    Mdl = Page->Mdl;
 
     ASSERT(Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
     Buffer = Mdl->MappedSystemVa;
@@ -1093,7 +1095,7 @@ ControllerSetHashKey(
                            FrontendGetBackendDomain(Frontend),
                            Pfn,
                            TRUE,
-                           &Entry);
+                           &Page->Entry);
     if (!NT_SUCCESS(status))
         goto fail2;
 
@@ -1101,7 +1103,7 @@ ControllerSetHashKey(
                                   XEN_NETIF_CTRL_TYPE_SET_HASH_KEY,
                                   XENBUS_GNTTAB(GetReference,
                                                 &Controller->GnttabInterface,
-                                                Entry),
+                                                Page->Entry),
                                   Size,
                                   0);
     if (!NT_SUCCESS(status))
@@ -1111,12 +1113,7 @@ ControllerSetHashKey(
     if (!NT_SUCCESS(status))
         goto fail4;
 
-    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
-                                       Controller->GnttabCache,
-                                       TRUE,
-                                       Entry);
-
-    __FreePage(Mdl);
+    __ControllerReleasePage(Controller, Page);
 
     __ControllerReleaseLock(Controller);
 
@@ -1128,15 +1125,10 @@ fail4:
 fail3:
     Error("fail3\n");
 
-    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
-                                       Controller->GnttabCache,
-                                       TRUE,
-                                       Entry);
-
 fail2:
     Error("fail2\n");
 
-    __FreePage(Mdl);
+    __ControllerReleasePage(Controller, Page);
 
 fail1:
     Error("fail1 (%08x)\n", status);
@@ -1238,10 +1230,10 @@ ControllerSetHashMapping(
     )
 {
     PXENVIF_FRONTEND                Frontend;
+    PXENVIF_GNTTAB_PAGE             Page;
     PMDL                            Mdl;
     PUCHAR                          Buffer;
     PFN_NUMBER                      Pfn;
-    PXENBUS_GNTTAB_ENTRY            Entry;
     NTSTATUS                        status;
 
     Frontend = Controller->Frontend;
@@ -1252,11 +1244,13 @@ ControllerSetHashMapping(
     if (Size * sizeof (ULONG) > PAGE_SIZE)
         goto fail1;
 
-    Mdl = __AllocatePage();
+    Page = __GnttabAllocatePage();
 
     status = STATUS_NO_MEMORY;
-    if (Mdl == NULL)
+    if (Page == NULL)
         goto fail2;
+
+    Mdl = Page->Mdl;
 
     ASSERT(Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA);
     Buffer = Mdl->MappedSystemVa;
@@ -1273,7 +1267,7 @@ ControllerSetHashMapping(
                            FrontendGetBackendDomain(Frontend),
                            Pfn,
                            TRUE,
-                           &Entry);
+                           &Page->Entry);
     if (!NT_SUCCESS(status))
         goto fail3;
 
@@ -1281,7 +1275,7 @@ ControllerSetHashMapping(
                                   XEN_NETIF_CTRL_TYPE_SET_HASH_MAPPING,
                                   XENBUS_GNTTAB(GetReference,
                                                 &Controller->GnttabInterface,
-                                                Entry),
+                                                Page->Entry),
                                   Size,
                                   Offset);
     if (!NT_SUCCESS(status))
@@ -1291,12 +1285,7 @@ ControllerSetHashMapping(
     if (!NT_SUCCESS(status))
         goto fail5;
 
-    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
-                                       Controller->GnttabCache,
-                                       TRUE,
-                                       Entry);
-
-    __FreePage(Mdl);
+    __ControllerReleasePage(Controller, Page);
 
     __ControllerReleaseLock(Controller);
 
@@ -1308,15 +1297,10 @@ fail5:
 fail4:
     Error("fail4\n");
 
-    (VOID) __GnttabRevokeForeignAccess(&Controller->GnttabInterface,
-                                       Controller->GnttabCache,
-                                       TRUE,
-                                       Entry);
-
 fail3:
     Error("fail3\n");
 
-    __FreePage(Mdl);
+    __ControllerReleasePage(Controller, Page);
 
 fail2:
     Error("fail2\n");
