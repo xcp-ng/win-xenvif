@@ -1660,6 +1660,7 @@ __ReceiverRingSwizzle(
     }
 }
 
+_Acquires_nonreentrant_lock_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __ReceiverRingAcquireLock(
@@ -1671,6 +1672,7 @@ __ReceiverRingAcquireLock(
     KeAcquireSpinLockAtDpcLevel(&Ring->Lock);
 }
 
+_Acquires_nonreentrant_lock_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static DECLSPEC_NOINLINE VOID
 ReceiverRingAcquireLock(
@@ -1680,6 +1682,8 @@ ReceiverRingAcquireLock(
     __ReceiverRingAcquireLock(Ring);
 }
 
+_Requires_lock_held_(Ring->Lock)
+_Releases_lock_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __ReceiverRingReleaseLock(
@@ -1688,10 +1692,11 @@ __ReceiverRingReleaseLock(
 {
     ASSERT3U(KeGetCurrentIrql(), ==, DISPATCH_LEVEL);
 
-#pragma prefast(disable:26110)
     KeReleaseSpinLockFromDpcLevel(&Ring->Lock);
 }
 
+_Requires_lock_held_(Ring->Lock)
+_Releases_lock_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static DECLSPEC_NOINLINE VOID
 ReceiverRingReleaseLock(
@@ -1982,6 +1987,8 @@ __ReceiverRingReturnPacket(
     }
 }
 
+_Requires_lock_held_(Ring->Lock)
+_IRQL_requires_(DISPATCH_LEVEL)
 static FORCEINLINE VOID
 __ReceiverRingEmpty(
     _In_ PXENVIF_RECEIVER_RING  Ring
@@ -2106,6 +2113,7 @@ __ReceiverRingQueuePacket(
     } while (InterlockedCompareExchangePointer(&Ring->PacketQueue, (PVOID)New, (PVOID)Old) != Old);
 }
 
+_Requires_lock_held_(Ring->Lock)
 _IRQL_requires_(DISPATCH_LEVEL)
 static DECLSPEC_NOINLINE ULONG
 ReceiverRingPoll(
