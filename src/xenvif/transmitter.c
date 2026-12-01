@@ -4463,10 +4463,12 @@ __TransmitterRingAbortPackets(
         Count++;
     }
 
-    Info("%s[%u]: aborted %u packets\n",
-         FrontendGetPath(Frontend),
-         Ring->Index,
-         Count);
+    if (Count > 0) {
+        Info("%s[%u]: aborted %u packets\n",
+             FrontendGetPath(Frontend),
+             Ring->Index,
+             Count);
+    }
 
     ASSERT3U(Ring->PacketsSent, ==, Ring->PacketsPrepared - Ring->PacketsUnprepared);
     ASSERT3U(Ring->PacketsPrepared, ==, Ring->PacketsCopied + Ring->PacketsGranted + Ring->PacketsFaked);
@@ -5541,7 +5543,7 @@ TransmitterAbortPackets(
 
     KeRaiseIrql(DISPATCH_LEVEL, &Irql);
 
-    Index = FrontendGetNumQueues(Frontend);
+    Index = FrontendGetMaxQueues(Frontend);
     while (--Index >= 0) {
         PXENVIF_TRANSMITTER_RING    Ring = Transmitter->Ring[Index];
 
