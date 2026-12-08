@@ -1029,7 +1029,20 @@ PdoSuspendCallbackLate(
     __PdoD0ToD3(Pdo);
 
     status = __PdoD3ToD0(Pdo);
-    ASSERT(NT_SUCCESS(status));
+    if (!NT_SUCCESS(status)) {
+        POWER_STATE PowerState;
+
+        Error("%s: failed to reconnect (%08x)\n",
+              __PdoGetName(Pdo),
+              status);
+
+        __PdoSetDevicePowerState(Pdo, PowerDeviceD0);
+
+        PowerState.DeviceState = PowerDeviceD0;
+        PoSetPowerState(__PdoGetDeviceObject(Pdo),
+                        DevicePowerState,
+                        PowerState);
+    }
 }
 
 // This function must not touch pageable code or data
