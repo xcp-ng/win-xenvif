@@ -5491,12 +5491,14 @@ TransmitterQueuePacket(
 
     Info = &Packet->Info;
 
-    (VOID) ParsePacket(BaseVa,
-                       XENVIF_TRANSMITTER_MAXIMUM_HEADER_LENGTH,
-                       TransmitterPullup,
-                       Transmitter,
-                       Payload,
-                       Info);
+    status = ParsePacket(BaseVa,
+                         XENVIF_TRANSMITTER_MAXIMUM_HEADER_LENGTH,
+                         TransmitterPullup,
+                         Transmitter,
+                         Payload,
+                         Info);
+    if (!NT_SUCCESS(status) && Info->EthernetHeader.Length != 0)
+        Info->Length = Packet->Length - Payload->Length;
 
     Algorithm = Hash->Algorithm;
 
