@@ -806,12 +806,15 @@ TransmitterRingDebugCallback(
                  Ring->FragmentsReclaimed);
 }
 
+static XENVIF_PARSE_PULLUP  TransmitterPullup;
+
+_Use_decl_annotations_
 static BOOLEAN
 TransmitterPullup(
-    _In_ PVOID                          Argument,
-    _Out_writes_bytes_(Length) PUCHAR   DestinationVa,
-    _Inout_ PXENVIF_PACKET_PAYLOAD      Payload,
-    _In_ ULONG                          Length
+    PVOID                               Argument,
+    PUCHAR                              DestinationVa,
+    PXENVIF_PACKET_PAYLOAD              Payload,
+    ULONG                               Length
     )
 {
     PMDL                                Mdl;

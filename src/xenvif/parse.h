@@ -33,30 +33,58 @@
 #ifndef _XENVIF_PARSE_H
 #define _XENVIF_PARSE_H
 
+#include <wdm.h>
 #include <vif_interface.h>
 
+// Bytes of a packet that are not yet pulled up into a header buffer.
 typedef struct _XENVIF_PACKET_PAYLOAD {
+    // First MDL. The bytes continue through Mdl->Next.
     PMDL    Mdl;
+    // Offset of the first byte in the data of Mdl.
     ULONG   Offset;
+    // Number of bytes.
     ULONG   Length;
 } XENVIF_PACKET_PAYLOAD, *PXENVIF_PACKET_PAYLOAD;
 
+// Move the first Length bytes of Payload into Buffer.
+// Return FALSE and change nothing if Payload holds fewer than Length bytes.
+_Success_(return != FALSE)
 typedef BOOLEAN
-(*XENVIF_PARSE_PULLUP)(
-    _In_ PVOID                  Argument,
-    _In_ PUCHAR                 Buffer,
-    _In_ PXENVIF_PACKET_PAYLOAD Payload,
-    _In_ ULONG                  Length
+XENVIF_PARSE_PULLUP(
+    // Context passed to ParsePacket().
+    _In_ PVOID                                             Argument,
+    _Out_writes_bytes_(Length) PUCHAR                      Buffer,
+    // On returning TRUE, Payload is advanced past the moved bytes. MDLs that
+    // are completely moved may be freed.
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD  Payload,
+    _In_ ULONG                                             Length
     );
 
+typedef XENVIF_PARSE_PULLUP*    PXENVIF_PARSE_PULLUP;
+
+// Pull up the headers of a packet into StartVa, in packet order: Ethernet (with
+// optional 802.1Q tag), then LLC/SNAP or IPv4/IPv6 (with options), then TCP or
+// UDP unless the packet is an IP fragment.
+// Stop with STATUS_SUCCESS at an unrecognized protocol.
+//
+// Return STATUS_UNSUCCESSFUL if a header is truncated, invalid or longer than
+// StartLen allows. Bytes of the failed header may already be moved out of
+// Payload. Callers should keep track of the initial payload length to know
+// exactly how many bytes were pulled up.
 extern NTSTATUS
 ParsePacket(
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_ PXENVIF_PACKET_PAYLOAD          Payload,
-    _Out_ PXENVIF_PACKET_INFO               Info
+    // Receives the headers at their offsets in the packet.
+    _Out_writes_bytes_to_(StartLen, Info->Length) PUCHAR   StartVa,
+    _In_ ULONG                                             StartLen,
+    _In_ PXENVIF_PARSE_PULLUP                              Pullup,
+    // Passed to Pullup.
+    _In_ PVOID                                             Argument,
+    // On entry, the whole packet. On return, the bytes after the headers that
+    // Info->Length counts, minus any bytes of a failed header.
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD  Payload,
+    // Must be zero-initialized on entry. On return, describes the headers that
+    // parsed successfully. The fields of a failed header are zero.
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_INFO     Info
     );
 
 #endif  // _XENVIF_PARSE_H

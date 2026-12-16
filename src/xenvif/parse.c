@@ -44,15 +44,16 @@
 #include "assert.h"
 #include "util.h"
 
+_Success_(return != FALSE)
 static FORCEINLINE BOOLEAN
 __ParsePullup(
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ ULONG                              Offset,
-    _In_ PXENVIF_PACKET_PAYLOAD             Payload,
-    _In_ ULONG                              Length
+    _In_ PXENVIF_PARSE_PULLUP                                Pullup,
+    _In_ PVOID                                               Argument,
+    _Out_writes_bytes_to_(StartLen, Offset + Length) PUCHAR  StartVa,
+    _In_ ULONG                                               StartLen,
+    _In_ ULONG                                               Offset,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD    Payload,
+    _In_ ULONG                                               Length
     )
 {
     ASSERT3U(StartLen, >, Offset);
@@ -68,16 +69,16 @@ __ParsePullup(
 
 static FORCEINLINE NTSTATUS
 __ParseTcpHeader(
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ ULONG                              Offset,
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_ PXENVIF_PACKET_PAYLOAD          Payload,
-    _Out_ PXENVIF_PACKET_INFO               Info
+    _Out_writes_bytes_to_(StartLen, Info->Length) PUCHAR   StartVa,
+    _In_ ULONG                                             StartLen,
+    _In_ ULONG                                             Offset,
+    _In_ PXENVIF_PARSE_PULLUP                              Pullup,
+    _In_ PVOID                                             Argument,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD  Payload,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_INFO     Info
     )
 {
-    PTCP_HEADER                             Header;
+    PTCP_HEADER                                            Header;
 
     Info->TcpHeader.Offset = Offset;
 
@@ -138,13 +139,13 @@ fail1:
 
 static FORCEINLINE NTSTATUS
 __ParseUdpHeader(
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ ULONG                              Offset,
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_ PXENVIF_PACKET_PAYLOAD          Payload,
-    _Out_ PXENVIF_PACKET_INFO               Info
+    _Out_writes_bytes_to_(StartLen, Info->Length) PUCHAR   StartVa,
+    _In_ ULONG                                             StartLen,
+    _In_ ULONG                                             Offset,
+    _In_ PXENVIF_PARSE_PULLUP                              Pullup,
+    _In_ PVOID                                             Argument,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD  Payload,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_INFO     Info
     )
 {
     Info->UdpHeader.Offset = Offset;
@@ -174,19 +175,19 @@ fail1:
 
 static FORCEINLINE NTSTATUS
 __ParseIpVersion4Header(
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ ULONG                              Offset,
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_ PXENVIF_PACKET_PAYLOAD          Payload,
-    _Out_ PXENVIF_PACKET_INFO               Info
+    _Out_writes_bytes_to_(StartLen, Info->Length) PUCHAR   StartVa,
+    _In_ ULONG                                             StartLen,
+    _In_ ULONG                                             Offset,
+    _In_ PXENVIF_PARSE_PULLUP                              Pullup,
+    _In_ PVOID                                             Argument,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD  Payload,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_INFO     Info
     )
 {
-    PIPV4_HEADER                            Header;
-    USHORT                                  PacketLength;
-    USHORT                                  FragmentOffsetAndFlags;
-    NTSTATUS                                status;
+    PIPV4_HEADER                                           Header;
+    USHORT                                                 PacketLength;
+    USHORT                                                 FragmentOffsetAndFlags;
+    NTSTATUS                                               status;
 
     Info->IpHeader.Offset = Offset;
 
@@ -239,7 +240,7 @@ __ParseIpVersion4Header(
 
     FragmentOffsetAndFlags = NTOHS(Header->FragmentOffsetAndFlags);
     Info->IsAFragment = IPV4_IS_A_FRAGMENT(FragmentOffsetAndFlags) ? TRUE : FALSE;
-    
+
     status = STATUS_SUCCESS;
     if (Info->IsAFragment)
         goto done;
@@ -289,21 +290,21 @@ fail1:
 
 static FORCEINLINE NTSTATUS
 __ParseIpVersion6Header(
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ ULONG                              Offset,
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_ PXENVIF_PACKET_PAYLOAD          Payload,
-    _Out_ PXENVIF_PACKET_INFO               Info
+    _Out_writes_bytes_to_(StartLen, Info->Length) PUCHAR   StartVa,
+    _In_ ULONG                                             StartLen,
+    _In_ ULONG                                             Offset,
+    _In_ PXENVIF_PARSE_PULLUP                              Pullup,
+    _In_ PVOID                                             Argument,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD  Payload,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_INFO     Info
     )
 {
-    PIPV6_HEADER                            Header;
-    USHORT                                  PayloadLength;
-    UCHAR                                   NextHeader;
-    ULONG                                   Count;
-    BOOLEAN                                 Finished;
-    NTSTATUS                                status;
+    PIPV6_HEADER                                           Header;
+    USHORT                                                 PayloadLength;
+    UCHAR                                                  NextHeader;
+    ULONG                                                  Count;
+    BOOLEAN                                                Finished;
+    NTSTATUS                                               status;
 
     Info->IpHeader.Offset = Offset;
 
@@ -446,7 +447,7 @@ __ParseIpVersion6Header(
     status = STATUS_SUCCESS;
     if (Info->IsAFragment)
         goto done;
-    
+
     switch (NextHeader) {
     case IPPROTO_TCP:
         status = __ParseTcpHeader(StartVa,
@@ -493,16 +494,16 @@ fail1:
 
 static FORCEINLINE NTSTATUS
 __ParseLLCSnapHeader(
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ ULONG                              Offset,
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_ PXENVIF_PACKET_PAYLOAD          Payload,
-    _Out_ PXENVIF_PACKET_INFO               Info
+    _Out_writes_bytes_to_(StartLen, Info->Length) PUCHAR   StartVa,
+    _In_ ULONG                                             StartLen,
+    _In_ ULONG                                             Offset,
+    _In_ PXENVIF_PARSE_PULLUP                              Pullup,
+    _In_ PVOID                                             Argument,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD  Payload,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_INFO     Info
     )
 {
-    PLLC_SNAP_HEADER                        Header;
+    PLLC_SNAP_HEADER                                       Header;
 
     Info->LLCSnapHeader.Offset = Offset;
 
@@ -552,19 +553,19 @@ fail1:
 
 static FORCEINLINE NTSTATUS
 __ParseEthernetHeader(
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ ULONG                              Offset,
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_ PXENVIF_PACKET_PAYLOAD          Payload,
-    _Out_ PXENVIF_PACKET_INFO               Info
+    _Out_writes_bytes_to_(StartLen, Info->Length) PUCHAR   StartVa,
+    _In_ ULONG                                             StartLen,
+    _In_ ULONG                                             Offset,
+    _In_ PXENVIF_PARSE_PULLUP                              Pullup,
+    _In_ PVOID                                             Argument,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_PAYLOAD  Payload,
+    _Inout_ _Always_(_Post_valid_) PXENVIF_PACKET_INFO     Info
     )
 {
-    PETHERNET_HEADER                        Header;
-    USHORT                                  TypeOrLength;
-    BOOLEAN                                 IsLLC;
-    NTSTATUS                                status;
+    PETHERNET_HEADER                                       Header;
+    USHORT                                                 TypeOrLength;
+    BOOLEAN                                                IsLLC;
+    NTSTATUS                                               status;
 
     Info->EthernetHeader.Offset = Offset;
 
@@ -654,14 +655,15 @@ fail1:
     return STATUS_UNSUCCESSFUL;
 }
 
+_Use_decl_annotations_
 NTSTATUS
 ParsePacket(
-    _Inout_updates_bytes_(StartLen) PUCHAR  StartVa,
-    _In_ ULONG                              StartLen,
-    _In_ XENVIF_PARSE_PULLUP                Pullup,
-    _In_ PVOID                              Argument,
-    _Inout_ PXENVIF_PACKET_PAYLOAD          Payload,
-    _Out_ PXENVIF_PACKET_INFO               Info
+    PUCHAR                  StartVa,
+    ULONG                   StartLen,
+    PXENVIF_PARSE_PULLUP    Pullup,
+    PVOID                   Argument,
+    PXENVIF_PACKET_PAYLOAD  Payload,
+    PXENVIF_PACKET_INFO     Info
     )
 {
     ASSERT(IsZeroMemory(Info, sizeof (XENVIF_PACKET_INFO)));
