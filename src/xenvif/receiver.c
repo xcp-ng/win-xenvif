@@ -855,7 +855,8 @@ __ReceiverRingBuildSegment(
     // Adjust the segment TCP header
     TcpHeader = (PTCP_HEADER)(BaseVa + Info->TcpHeader.Offset);
 
-    TcpHeader->Flags &= ~(TCP_PSH | TCP_FIN);
+    if (SegmentSize < Payload->Length)
+        TcpHeader->Flags &= ~(TCP_PSH | TCP_FIN);
 
     // Copy in the payload
     for (;;) {
